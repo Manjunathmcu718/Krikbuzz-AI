@@ -1,9 +1,11 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 
 import asyncpg
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse
 
 from . import ai, ask, auth, chat, live, predictions
 from .config import Settings
@@ -70,6 +72,7 @@ async def matches(request: Request):
                 result.append({
                     **dict(match),
                     "scoreboard": score,
+                    "first_seq": balls[0]["seq"] if balls else None,
                     "over_index_base": 0,
                     "next_predictable_innings": upcoming[0] if upcoming else None,
                     "next_predictable_over": upcoming[1] if upcoming else None,
@@ -93,3 +96,23 @@ async def simulate(match_id: str, request: Request):
     if created is None:
         raise HTTPException(404, "Match not found")
     return created
+
+
+DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+
+@app.get("/{path:path}", include_in_schema=False)
+async def frontend(path: str):
+    """Serve Vite files and client routes after the API and documentation routes."""
+    if path.split("/", 1)[0] in {"api", "ws", "docs", "redoc", "openapi.json"}:
+        raise HTTPException(404, "Not found")
+    file = (DIST / path).resolve()
+    if not file.is_relative_to(DIST.resolve()):
+        raise HTTPException(404, "Not found")
+    if not file.is_file() and not file.suffix and not path.startswith("assets/"):
+        file = DIST / "index.html"
+    if not file.is_file():
+        raise HTTPException(404, "Not found")
+    cache = "public, max-age=31536000, immutable" if path.startswith("assets/") else "no-cache"
+    media = "application/manifest+json" if file.suffix == ".webmanifest" else None
+    return FileResponse(file, media_type=media, headers={"Cache-Control": cache})

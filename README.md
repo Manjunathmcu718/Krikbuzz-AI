@@ -3,7 +3,8 @@
 The backend runs a simulated India vs Australia match. Fans can follow the
 live score and commentary, ask about match statistics, read innings highlights,
 predict over totals, chat and compete on a leaderboard.
-An admin can bowl an extra delivery on demand. The React app is a placeholder.
+An admin can bowl an extra delivery on demand. The React match centre works
+on phones and desktops and keeps the latest scorecard available offline.
 
 ## Setup from a fresh clone
 
@@ -54,10 +55,52 @@ commands from the repository root.
    npm.cmd run dev
    ```
 
-Open [the placeholder](http://localhost:5173) or [the API docs](http://127.0.0.1:8000/docs).
-Vite proxies `/api` and `/ws` to FastAPI during development. Running
-`npm.cmd run build` inside `frontend` produces `frontend/dist`. Serving that
-directory from FastAPI is a later step.
+Open [the development app](http://localhost:5173) or [the API docs](http://127.0.0.1:8000/docs).
+Vite proxies `/api` and `/ws` to FastAPI. Development skips service worker registration.
+
+## Serve the production build locally
+
+After steps 1–3, run the following from the repository root. If FastAPI is
+already running, skip the final command.
+
+```powershell
+Set-Location frontend
+npm.cmd ci
+npm.cmd run build
+Set-Location ..
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+```
+
+Open [Krikbuzz Live](http://127.0.0.1:8000/). FastAPI serves `frontend/dist`,
+client routes, the API, docs and WebSocket on one origin. The browser chooses
+`ws` or `wss` from the page protocol. If necessary, set `VITE_WS_URL` to an
+absolute WebSocket URL ending in `/ws` before building. Keep all secrets on
+the server.
+
+## Try the match centre
+
+- **Feed** shows the newest balls first. Expand Scorecard on a phone to view
+  batting, bowling and runs per over. Use the arrow keys, Home or End on the
+  tab bar to switch views.
+- **Predict** labels overs 1 through 5 and sends the zero-based index from
+  the server. Log in to make a pick or send a message in **Chat**. The
+  session is saved in local storage. Log out on shared devices.
+- **Ask AI** works without login. In a browser with speech recognition, click
+  the microphone on localhost or HTTPS, allow access, and speak a question.
+  Check the transcript and press Enter or the arrow to submit. Recognition
+  may require internet access. Typing and quick questions work without a mic.
+- **Offline scorecard** works on the production build. Visit once online and
+  wait for a delivery. In Chrome DevTools, check Application → Service workers,
+  set Network → Offline and reload normally. Look for “Offline — showing last
+  saved score” and the saved deliveries and summaries. Return to Online to
+  resume live updates. Use the browser's install option to add the app when
+  offered.
+
+The worker caches only the shell, icons, fonts and built assets. The browser
+stores the current cycle's scorecard, balls and highlights separately in
+local storage. It resumes at the latest `seq` and refreshes history and
+summaries to cover missed events. Chat, predictions and questions require a
+connection and are never queued offline.
 
 ## Try the API
 
@@ -66,7 +109,7 @@ directory from FastAPI is a later step.
 | `GET /api/health` | `{"status":"ok"}` |
 | `POST /api/auth/signup` | Send `email`, `password`, `name`. Returns a fan and token. Duplicate email returns 409. |
 | `POST /api/auth/login` | Send `email`, `password`. Returns the user and a 24-hour JWT. Invalid credentials return 401. |
-| `GET /api/matches` | Array of matches with a nested `scoreboard`, `over_index_base`, `next_predictable_innings` and `next_predictable_over`. |
+| `GET /api/matches` | Array of matches with a nested `scoreboard`, the current cycle's `first_seq` (null before play), `over_index_base`, `next_predictable_innings` and `next_predictable_over`. |
 | `GET /api/matches/demo/balls?since=42` | All deliveries after 42 in order, including previous cycles. Omit `since` to start at 0. |
 | `POST /api/matches/demo/simulate` | Returns the newly stored delivery. Requires an admin bearer token. Missing or invalid tokens return 401, fans receive 403. |
 | `POST /api/matches/demo/predictions` | Requires a bearer token. Returns the saved pick with its server-assigned `cycle_id`. |
@@ -256,6 +299,9 @@ requires one designated writer and shared event distribution.
 
 ## Tests
 
+Build the frontend first to include the FastAPI static serving smoke test.
+Run the JavaScript tests from the repository root with `npm.cmd --prefix frontend test`.
+
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 ```
@@ -280,7 +326,5 @@ tests use mocked HTTP responses and require no API keys or credits. AI tests
 exercise delayed commentary, zero viewers, unsupported questions, numerical
 errors, ties, answer caching, innings endings and cycle isolation.
 
-## Remaining challenge work
-
-The React app is still a placeholder. The mobile match interface and
-same-origin production serving are still ahead.
+The frontend tests cover legal-ball counts, scoring, duplicate replays,
+out-of-order commentary, offline snapshots and stale events after resets.
