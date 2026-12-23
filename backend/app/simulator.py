@@ -116,16 +116,20 @@ async def store_delivery(conn: asyncpg.Connection, match_id: str):
         scored = None
         if row["is_legal"] and row["ball_in_over"] == 6:
             scored = await score_over(conn, row)
-        return dict(row), row["cycle_id"] != match["cycle_id"], scored
+        reset = row["cycle_id"] != match["cycle_id"]
+        # Capture exactly this delivery's cycle. A later task must never read ahead.
+        current = {**dict(match), "current_innings": row["innings"], "cycle_id": row["cycle_id"]}
+        rows = [row] if reset else [*balls, row]
+        return dict(row), reset, scored, current, rows
 
 
-async def bowl(pool: asyncpg.Pool, feeds, match_id: str) -> dict | None:
+async def bowl(pool: asyncpg.Pool, feeds, match_id: str, *, ai=None) -> dict | None:
     feed = feeds[match_id]
     async with feed.write_lock, pool.acquire() as conn:
         result = await store_delivery(conn, match_id)
         if result is None:
             return None
-        created, reset, scored = result
+        created, reset, scored, match, rows = result
         # Commit first, then enqueue synchronously. No socket or API waits here.
         if reset:
             feed.publish({
@@ -133,6 +137,8 @@ async def bowl(pool: asyncpg.Pool, feeds, match_id: str) -> dict | None:
                 "cycle_id": created["cycle_id"], "first_seq": created["seq"],
             })
         feed.publish({"type": "ball", **created})
+        if ai is not None:
+            ai.start(ai.after_ball(feed, match, rows))
         if scored and feed.viewers:
             feed.publish(scored)
             try:
@@ -145,12 +151,12 @@ async def bowl(pool: asyncpg.Pool, feeds, match_id: str) -> dict | None:
         return created
 
 
-async def run_simulator(pool: asyncpg.Pool, feeds, interval: float) -> None:
+async def run_simulator(pool: asyncpg.Pool, feeds, interval: float, **bowl_options) -> None:
     loop = asyncio.get_running_loop()
     while True:
         started = loop.time()
         try:
-            await bowl(pool, feeds, "demo")
+            await bowl(pool, feeds, "demo", **bowl_options)
         except Exception:
             logger.exception("Demo delivery failed. Retrying on the next tick.")
         # Include DB time in the interval. Cancellation still propagates on shutdown.

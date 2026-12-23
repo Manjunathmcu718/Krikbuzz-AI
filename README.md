@@ -1,7 +1,8 @@
 # Krikbuzz Live
 
 The backend runs a simulated India vs Australia match. Fans can follow the
-live score, replay deliveries, predict over totals, chat and compete on a leaderboard.
+live score and commentary, ask about match statistics, read innings highlights,
+predict over totals, chat and compete on a leaderboard.
 An admin can bowl an extra delivery on demand. The React app is a placeholder.
 
 ## Setup from a fresh clone
@@ -73,6 +74,8 @@ directory from FastAPI is a later step.
 | `GET /api/matches/demo/leaderboard` | Public array of `user_id`, `name`, `points`, `exact_hits` and `predictions_count`, ranked by points, then exact hits. |
 | `GET /api/matches/demo/chat?limit=50` | Returns `{"messages": [...]}` with the most recent messages, oldest first. The limit defaults to 50 and is clamped to 1–100. |
 | `POST /api/matches/demo/chat` | Requires a bearer token. Send `{"text":"What a classic cover drive!"}`. Returns the saved message with HTTP 201. |
+| `POST /api/matches/demo/ask` | Public. Send `{"question":"Who is the top scorer?"}` and receive `{"answer":"..."}`. |
+| `GET /api/matches/demo/summaries` | Public. Returns `{"summaries":[...]}` for the current cycle in innings order. Each entry has `cycle_id`, `innings`, `highlights` and `created_at`. |
 | `WS /ws?matchId=demo&since=42` | Replays missed deliveries, then streams live events with `type: "ball"` and top-level `seq`. |
 
 To see the score change, run the following twice in PowerShell.
@@ -157,6 +160,65 @@ messages that passed the local filter. This keeps chat available during
 outages, though the local rules can miss contextual abuse. No database
 connection or ball writer lock is held while waiting for a model.
 
+## M6 commentary and G2 innings highlights
+
+The simulator commits and broadcasts the ball first. It then schedules
+background work with the exact deliveries through that ball. The task uses
+the original cycle and sequence even if another delivery arrives or the demo
+restarts before the model responds. FastAPI keeps task references and drains
+them before closing the shared HTTP client and PostgreSQL pool.
+
+- The commentary model receives only the two players, runs, extras, wicket
+  flag and post-delivery score, wickets and overs. Its sentence is limited
+  to 25 words. A timeout or unsupported detail triggers a local template.
+- A completed innings triggers three highlights covering the final score,
+  top batting performance and bowling or run rate. The same rule handles
+  the over limit, ten wickets and a successful chase. PostgreSQL stores one
+  JSON array per match, cycle and innings. The summaries endpoint returns
+  an empty array until the first summary is ready.
+- With no connected viewers both automatic updates use deterministic text
+  and save it without spending provider credits. A fan can still use
+  `/ask` without a WebSocket connection.
+
+The WebSocket sends `commentary` with `matchId`, `seq` and `text`. Update the
+existing ball by sequence. A delayed line can arrive after the next delivery,
+so only `ball` events advance the reconnect cursor. Replayed balls include
+their stored `commentary`, which can be null while generation is pending.
+The `innings_summary` event contains `matchId`, `cycle_id`, `innings` and exactly
+three strings in `highlights`. Use the cycle ID to ignore late notifications
+from a previous loop. Refresh `/summaries` on reconnect.
+
+## Ask the Match
+
+```powershell
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/matches/demo/ask' -ContentType 'application/json' -Body '{"question":"What is the current run rate?"}'
+```
+
+The endpoint accepts requests with or without a bearer token. Blank questions
+and questions longer than 300 characters return 422. An unknown match returns
+404. Each IP gets 15 uncached questions per 60 seconds. A 429 response includes
+`Retry-After` in seconds.
+
+1. PostgreSQL supplies a consistent view of the match and its current cycle.
+   `match_stats.py` computes innings totals, batting and bowling figures, over
+   breakdowns, recent wickets, the last ball, target and result. Match leaders
+   include ties across both innings. Ask for the first, second or current
+   innings to narrow the scope.
+2. `ask.py` resolves a supported question to a verified fact. Try “Who took the
+   most wickets?”, “What happened in the last over?” or “What is the score?”.
+   Unsupported subjects such as weather, player biographies, past tournaments
+   and future winners receive “I don't have that information in the current
+   match record.” The English question patterns are deliberately conservative.
+3. A configured model can rephrase the fact at temperature zero using the
+   question and computed snapshot. Python handles the arithmetic. The numeric
+   check compares decimal values, so `6.50` matches `6.5`. The answer must
+   also preserve the relevant names and numbers in order. A value found
+   elsewhere in the snapshot cannot replace the requested run total.
+   If the response fails validation, the API returns the verified fact.
+4. The in-memory cache holds 256 answers keyed by match, cycle, last ball
+   sequence and the trimmed, lowercased question. Concurrent identical
+   questions share one lookup. A new ball changes the cache key.
+
 ## How a delivery reaches a fan
 
 1. `backend/app/main.py` owns the connection pool and simulator task.
@@ -214,8 +276,11 @@ concurrent deliveries and picks, locks, scoring with extras, migration of
 existing scores, cycle resets and chat history. WebSocket tests cover an
 overlapping replay, deduplication, serialization, slow socket cleanup and chat
 delivery. Chat tests include concurrent attempts and blocked messages. Provider
-tests use mocked HTTP responses and require no API keys or credits.
+tests use mocked HTTP responses and require no API keys or credits. AI tests
+exercise delayed commentary, zero viewers, unsupported questions, numerical
+errors, ties, answer caching, innings endings and cycle isolation.
 
 ## Remaining challenge work
 
-AI commentary, match Q&A and the full mobile interface are still ahead.
+The React app is still a placeholder. The mobile match interface and
+same-origin production serving are still ahead.

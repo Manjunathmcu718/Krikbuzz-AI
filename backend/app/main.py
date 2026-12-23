@@ -5,7 +5,7 @@ import asyncpg
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
-from . import auth, chat, live, predictions
+from . import ai, ask, auth, chat, live, predictions
 from .config import Settings
 from .database import balls_since, cycle_balls, initialize, require_match
 from .llm import LLMClient
@@ -24,9 +24,11 @@ async def lifespan(app: FastAPI):
     ) as pool:
         app.state.llm = LLMClient(settings, http)
         app.state.pool = pool
+        app.state.ai = ai.MatchAI(pool, app.state.llm)
+        app.state.answers = ask.AnswerCache()
         await initialize(pool, settings)
         simulator = asyncio.create_task(
-            run_simulator(pool, app.state.feeds, settings.demo_ball_interval_sec),
+            run_simulator(pool, app.state.feeds, settings.demo_ball_interval_sec, ai=app.state.ai),
             name="demo-simulator",
         )
         try:
@@ -35,10 +37,13 @@ async def lifespan(app: FastAPI):
             simulator.cancel()
             with suppress(asyncio.CancelledError):
                 await simulator
+            await app.state.ai.drain()
             live.feeds.clear()
 
 
 app = FastAPI(title="Krikbuzz Live", lifespan=lifespan)
+app.include_router(ai.router)
+app.include_router(ask.router)
 app.include_router(auth.router)
 app.include_router(chat.router)
 app.include_router(live.router)
@@ -83,7 +88,8 @@ async def history(
 
 @app.post("/api/matches/{match_id}/simulate", dependencies=[Depends(auth.require_admin)])
 async def simulate(match_id: str, request: Request):
-    created = await bowl(request.app.state.pool, request.app.state.feeds, match_id)
+    state = request.app.state
+    created = await bowl(state.pool, state.feeds, match_id, ai=state.ai)
     if created is None:
         raise HTTPException(404, "Match not found")
     return created

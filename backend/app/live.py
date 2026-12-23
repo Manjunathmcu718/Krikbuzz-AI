@@ -50,7 +50,8 @@ class MatchFeed:
     def publish(self, event: dict):
         if not self.viewers:
             return
-        seq = event.get("seq")
+        # Commentary references a ball's seq but is not a second delivery.
+        seq = event["seq"] if event["type"] == "ball" else None
         message = (seq, encode(event))
         for viewer in self.viewers:
             if viewer.buffering and viewer.first_buffered_seq is None and seq is not None:

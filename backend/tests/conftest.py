@@ -33,6 +33,10 @@ def test_database(monkeypatch):
     monkeypatch.setenv("ADMIN_EMAIL", "admin@example.com")
     monkeypatch.setenv("ADMIN_PASSWORD", "test-admin")
     monkeypatch.setenv("DEMO_BALL_INTERVAL_SEC", "3")
+    # Background innings jobs must never contact real providers during tests.
+    for provider in ("GEMINI", "MISTRAL", "OPENROUTER"):
+        monkeypatch.setenv(f"{provider}_API_KEY", "")
+        monkeypatch.setenv(f"{provider}_MODEL", "")
     asyncio.run(execute(f"CREATE SCHEMA {schema}"))
     try:
         yield dsn
