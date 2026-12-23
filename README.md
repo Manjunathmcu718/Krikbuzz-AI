@@ -1,7 +1,7 @@
 # Krikbuzz Live
 
 The backend runs a simulated India vs Australia match. Fans can follow the
-live score, replay deliveries, predict over totals and compete on a leaderboard.
+live score, replay deliveries, predict over totals, chat and compete on a leaderboard.
 An admin can bowl an extra delivery on demand. The React app is a placeholder.
 
 ## Setup from a fresh clone
@@ -71,6 +71,8 @@ directory from FastAPI is a later step.
 | `POST /api/matches/demo/predictions` | Requires a bearer token. Returns the saved pick with its server-assigned `cycle_id`. |
 | `GET /api/matches/demo/predictions/me` | Requires a bearer token. Returns `{"predictions": [...]}` for the signed-in user, newest cycle first. |
 | `GET /api/matches/demo/leaderboard` | Public array of `user_id`, `name`, `points`, `exact_hits` and `predictions_count`, ranked by points, then exact hits. |
+| `GET /api/matches/demo/chat?limit=50` | Returns `{"messages": [...]}` with the most recent messages, oldest first. The limit defaults to 50 and is clamped to 1–100. |
+| `POST /api/matches/demo/chat` | Requires a bearer token. Send `{"text":"What a classic cover drive!"}`. Returns the saved message with HTTP 201. |
 | `WS /ws?matchId=demo&since=42` | Replays missed deliveries, then streams live events with `type: "ball"` and top-level `seq`. |
 
 To see the score change, run the following twice in PowerShell.
@@ -112,6 +114,48 @@ order are `0-5`, `6-10` and `11+`. An exact pick earns 10 points, a neighboring
 bucket earns 3 and the opposite end earns 0. The delivery and scores commit
 together. The leaderboard totals points across all cycles. `predictions_count`
 includes pending picks. Overs that end early or are never played stay unscored.
+
+## Moderated fan chat
+
+Chat messages must contain 1–300 characters after trimming. Both chat routes
+return 404 for an unknown match. Posting without a valid bearer token returns 401.
+
+1. Each signed-in user gets five attempts per match in a sliding 10-second
+   window. A valid submission takes a slot before moderation, even if blocked.
+   Further attempts return 429 with `Retry-After` in seconds and skip the model.
+   The limiter uses the single worker's memory and resets on restart.
+2. A local word-boundary filter checks for slurs, harassment and threats.
+   Messages passing that check go to the first available model for a
+   temperature-zero `ALLOW` or `BLOCK` decision. A block returns HTTP 422 with
+   `error`, `reason` and `detail`. Blocked text is neither stored nor broadcast.
+3. PostgreSQL saves approved messages before the hub publishes a `chat` event.
+   The event contains `matchId` and `message`, with the same `id`, `user_id`,
+   `user_name`, `text` and `created_at` returned by POST. Chat events leave
+   the ball cursor unchanged. After reconnecting, fetch recent messages and
+   deduplicate by message ID.
+
+### Optional model configuration
+
+Use the root `.env` or server environment variables. Set both entries for each
+provider you want to enable. Use an active model ID from its dashboard and
+restart FastAPI after changing the settings. Keep keys out of Vite and Git.
+
+| Order | Provider API | Server key | Model ID |
+| --- | --- | --- | --- |
+| 1 | [Gemini](https://ai.google.dev/api/generate-content) | `GEMINI_API_KEY` | `GEMINI_MODEL` |
+| 2 | [Mistral](https://docs.mistral.ai/api/endpoint/chat) | `MISTRAL_API_KEY` | `MISTRAL_MODEL` |
+| 3 | [OpenRouter](https://openrouter.ai/docs/api-reference/overview) | `OPENROUTER_API_KEY` | `OPENROUTER_MODEL` |
+
+`backend/app/llm.py` reuses one asynchronous HTTP client. Each configured
+provider gets up to four seconds. A timeout, HTTP error (including 429) or
+invalid answer advances to the next provider. For chat, configured providers
+receive the trimmed message and classification instructions. Logs omit chat
+text, credentials and provider response bodies.
+
+If no provider answers, the caller's deterministic fallback runs. Chat allows
+messages that passed the local filter. This keeps chat available during
+outages, though the local rules can miss contextual abuse. No database
+connection or ball writer lock is held while waiting for a model.
 
 ## How a delivery reaches a fan
 
@@ -167,10 +211,11 @@ $env:TEST_DATABASE_URL = 'postgresql://krikbuzz:krikbuzz@127.0.0.1:5432/krikbuzz
 
 Database tests create and remove isolated schemas. They cover permissions,
 concurrent deliveries and picks, locks, scoring with extras, migration of
-existing scores and cycle resets. WebSocket tests cover an overlapping replay,
-deduplication, serialization and slow socket cleanup.
+existing scores, cycle resets and chat history. WebSocket tests cover an
+overlapping replay, deduplication, serialization, slow socket cleanup and chat
+delivery. Chat tests include concurrent attempts and blocked messages. Provider
+tests use mocked HTTP responses and require no API keys or credits.
 
 ## Remaining challenge work
 
-Fan chat, AI commentary, moderation, match Q&A and the full mobile interface
-are still ahead.
+AI commentary, match Q&A and the full mobile interface are still ahead.

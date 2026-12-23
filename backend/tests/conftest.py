@@ -7,6 +7,11 @@ import pytest
 
 
 @pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
 def test_database(monkeypatch):
     """Each integration test runs in a private, short-lived schema."""
     url = os.getenv("TEST_DATABASE_URL")

@@ -1,11 +1,17 @@
 from pathlib import Path
 
 import asyncpg
+from fastapi import HTTPException
 
 from .auth import hash_password
 from .config import Settings
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
+
+
+async def require_match(pool: asyncpg.Pool, match_id: str) -> None:
+    if not await pool.fetchval("SELECT 1 FROM matches WHERE id = $1", match_id):
+        raise HTTPException(404, "Match not found")
 
 
 async def initialize(pool: asyncpg.Pool, settings: Settings) -> None:

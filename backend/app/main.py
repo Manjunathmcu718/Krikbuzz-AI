@@ -2,11 +2,13 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 
 import asyncpg
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
-from . import auth, live, predictions
+from . import auth, chat, live, predictions
 from .config import Settings
-from .database import balls_since, cycle_balls, initialize
+from .database import balls_since, cycle_balls, initialize, require_match
+from .llm import LLMClient
 from .scoreboard import calculate_scoreboard
 from .simulator import bowl, run_simulator
 
@@ -16,9 +18,11 @@ async def lifespan(app: FastAPI):
     settings = Settings()
     app.state.settings = settings
     app.state.feeds = live.feeds
-    async with asyncpg.create_pool(
+    app.state.chat_limiter = chat.ChatLimiter()
+    async with httpx.AsyncClient() as http, asyncpg.create_pool(
         settings.database_url, min_size=1, max_size=10, command_timeout=10
     ) as pool:
+        app.state.llm = LLMClient(settings, http)
         app.state.pool = pool
         await initialize(pool, settings)
         simulator = asyncio.create_task(
@@ -36,6 +40,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Krikbuzz Live", lifespan=lifespan)
 app.include_router(auth.router)
+app.include_router(chat.router)
 app.include_router(live.router)
 app.include_router(predictions.router)
 
@@ -72,8 +77,7 @@ async def history(
     match_id: str, request: Request, since: int = Query(default=0, ge=0, le=2147483647)
 ):
     pool = request.app.state.pool
-    if not await pool.fetchval("SELECT 1 FROM matches WHERE id = $1", match_id):
-        raise HTTPException(404, "Match not found")
+    await require_match(pool, match_id)
     return {"balls": await balls_since(pool, match_id, since)}
 
 

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .auth import current_user
-from .database import cycle_balls
+from .database import cycle_balls, require_match
 from .scoreboard import calculate_scoreboard, innings_finished
 
 router = APIRouter(prefix="/api/matches/{match_id}", tags=["predictions"])
@@ -115,11 +115,6 @@ async def predict(
         if row is None:
             raise HTTPException(409, "You already predicted this over in this cycle.")
         return dict(row)
-
-
-async def require_match(pool, match_id: str):
-    if not await pool.fetchval("SELECT 1 FROM matches WHERE id = $1", match_id):
-        raise HTTPException(404, "Match not found")
 
 
 @router.get("/leaderboard")
