@@ -1,2 +1,4 @@
 -r requirements.txt
 pytest>=8,<10
+python-dotenv>=1,<2
+websockets>=15,<18

@@ -328,3 +328,37 @@ errors, ties, answer caching, innings endings and cycle isolation.
 
 The frontend tests cover legal-ball counts, scoring, duplicate replays,
 out-of-order commentary, offline snapshots and stale events after resets.
+
+### End-to-end checks against a running server
+
+From the repository root, use Python 3.11+ and the development requirements.
+Both scripts print Markdown tables and exit nonzero on failure.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
+.\.venv\Scripts\python.exe tests\contract_test.py --base-url http://127.0.0.1:8000 --env-file .env
+.\.venv\Scripts\python.exe tests\load_test_ws.py --url ws://127.0.0.1:8000
+```
+
+For a deployment, replace the example domain and set `ADMIN_EMAIL` and
+`ADMIN_PASSWORD` in the environment. The contract script also accepts
+`--admin-email` and `--admin-password`. Prefer the environment so credentials
+stay out of shell history. Explicit flags take precedence, followed by the
+environment, then the optional `--env-file`.
+
+```powershell
+.\.venv\Scripts\python.exe tests\contract_test.py --base-url https://your-host.example
+.\.venv\Scripts\python.exe tests\load_test_ws.py --url wss://your-host.example
+```
+
+The contract run changes the selected demo. It creates two unique fans, bowls
+one admin delivery, submits a prediction and posts one public chat message.
+These records remain after the run. Fan B uses five locally blocked messages
+to fill its rate window, then checks that the sixth attempt returns 429.
+If the final over is locked, the script waits for the next simulator cycle.
+
+The WebSocket run requires no credentials. It measures three live deliveries
+after all 50 viewers connect, then another after reconnect. Each latency is
+relative to the first viewer receiving that ball. The 1000 ms limit applies
+to the largest offset. The script disconnects one viewer for 12 seconds and
+compares its replay with the server cursor and an uninterrupted viewer.
