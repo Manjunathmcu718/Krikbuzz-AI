@@ -1,11 +1,10 @@
 import asyncio
-from collections import defaultdict
 from contextlib import asynccontextmanager, suppress
 
 import asyncpg
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 
-from . import auth, live
+from . import auth, live, predictions
 from .config import Settings
 from .database import balls_since, cycle_balls, initialize
 from .scoreboard import calculate_scoreboard
@@ -16,7 +15,7 @@ from .simulator import bowl, run_simulator
 async def lifespan(app: FastAPI):
     settings = Settings()
     app.state.settings = settings
-    app.state.feeds = defaultdict(live.MatchFeed)
+    app.state.feeds = live.feeds
     async with asyncpg.create_pool(
         settings.database_url, min_size=1, max_size=10, command_timeout=10
     ) as pool:
@@ -32,11 +31,13 @@ async def lifespan(app: FastAPI):
             simulator.cancel()
             with suppress(asyncio.CancelledError):
                 await simulator
+            live.feeds.clear()
 
 
 app = FastAPI(title="Krikbuzz Live", lifespan=lifespan)
 app.include_router(auth.router)
 app.include_router(live.router)
+app.include_router(predictions.router)
 
 
 @app.get("/api/health")
@@ -55,7 +56,14 @@ async def matches(request: Request):
                 score = calculate_scoreboard(
                     balls, cycle_id=match["cycle_id"], innings=match["current_innings"]
                 )
-                result.append({**dict(match), "scoreboard": score})
+                upcoming = predictions.next_open_over(match, balls, score)
+                result.append({
+                    **dict(match),
+                    "scoreboard": score,
+                    "over_index_base": 0,
+                    "next_predictable_innings": upcoming[0] if upcoming else None,
+                    "next_predictable_over": upcoming[1] if upcoming else None,
+                })
     return result
 
 

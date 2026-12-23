@@ -1,8 +1,8 @@
 # Krikbuzz Live
 
-Step 1 runs a simulated India vs Australia match. Fans can register, log in,
-read the score, replay deliveries and follow the live WebSocket feed. An admin
-can bowl an extra delivery on demand. The React app is a placeholder.
+The backend runs a simulated India vs Australia match. Fans can follow the
+live score, replay deliveries, predict over totals and compete on a leaderboard.
+An admin can bowl an extra delivery on demand. The React app is a placeholder.
 
 ## Setup from a fresh clone
 
@@ -65,9 +65,12 @@ directory from FastAPI is a later step.
 | `GET /api/health` | `{"status":"ok"}` |
 | `POST /api/auth/signup` | Send `email`, `password`, `name`. Returns a fan and token. Duplicate email returns 409. |
 | `POST /api/auth/login` | Send `email`, `password`. Returns the user and a 24-hour JWT. Invalid credentials return 401. |
-| `GET /api/matches` | Array of matches, each with a nested `scoreboard`. |
+| `GET /api/matches` | Array of matches with a nested `scoreboard`, `over_index_base`, `next_predictable_innings` and `next_predictable_over`. |
 | `GET /api/matches/demo/balls?since=42` | All deliveries after 42 in order, including previous cycles. Omit `since` to start at 0. |
 | `POST /api/matches/demo/simulate` | Returns the newly stored delivery. Requires an admin bearer token. Missing or invalid tokens return 401, fans receive 403. |
+| `POST /api/matches/demo/predictions` | Requires a bearer token. Returns the saved pick with its server-assigned `cycle_id`. |
+| `GET /api/matches/demo/predictions/me` | Requires a bearer token. Returns `{"predictions": [...]}` for the signed-in user, newest cycle first. |
+| `GET /api/matches/demo/leaderboard` | Public array of `user_id`, `name`, `points`, `exact_hits` and `predictions_count`, ranked by points, then exact hits. |
 | `WS /ws?matchId=demo&since=42` | Replays missed deliveries, then streams live events with `type: "ball"` and top-level `seq`. |
 
 To see the score change, run the following twice in PowerShell.
@@ -76,6 +79,39 @@ To see the score change, run the following twice in PowerShell.
 $matches = Invoke-RestMethod 'http://127.0.0.1:8000/api/matches'
 $matches[0].scoreboard | Select-Object innings, runs, wickets, overs, run_rate_display, last_seq
 ```
+
+## Predictions
+
+**Overs are zero-based.** A five-over innings uses `0` through `4`. Innings are
+`1` and `2`. Read both target fields from the same match in `GET /api/matches`.
+For example, the second over of the first innings appears as follows.
+
+```json
+{"over_index_base": 0, "next_predictable_innings": 1, "next_predictable_over": 1}
+```
+
+Send the following body to `POST /api/matches/demo/predictions` with
+`Authorization: Bearer <token>` to predict 6 to 10 runs in that over.
+
+```json
+{"innings": 1, "over": 1, "bucket": "6-10"}
+```
+
+The target is the earliest unstarted over in the current cycle. Later overs
+in the cycle are also eligible. During the last over of innings one the target
+advances to innings two, over zero. Both fields are `null` when the current
+cycle has no open overs left.
+
+The first delivery locks an over, even a wide or no-ball. Predictions and
+deliveries take the same match-row lock. A duplicate or locked pick returns
+409. Invalid innings, overs or buckets return 422. PostgreSQL enforces one pick
+per user, match, cycle, innings and over.
+
+On legal ball six, `predictions.py` sums bat runs and extras. The buckets in
+order are `0-5`, `6-10` and `11+`. An exact pick earns 10 points, a neighboring
+bucket earns 3 and the opposite end earns 0. The delivery and scores commit
+together. The leaderboard totals points across all cycles. `predictions_count`
+includes pending picks. Overs that end early or are never played stay unscored.
 
 ## How a delivery reaches a fan
 
@@ -92,10 +128,21 @@ $matches[0].scoreboard | Select-Object innings, runs, wickets, overs, run_rate_d
    a wide and a no-ball still read `0.5`. The next legal ball makes it `1.0`.
    Run rate uses legal deliveries, with a numeric `run_rate` and a two-decimal
    `run_rate_display`. The score resets each innings while `last_seq` advances.
-5. `live.py` wakes subscribers after commit. Each socket keeps its last sent
-   sequence. If a client falls behind, it reads the gap from PostgreSQL in
-   batches of 250 before returning to live delivery. A reconnecting client
-   supplies its last received `seq` as `since`.
+5. `live.py` registers a queue before reading replay history in batches of
+   250. It sends the history in order, drains buffered events and keeps using
+   the same queue for live delivery. Only balls advance `last_sent_seq`.
+   Reconnect using the last received ball's `seq` as `since`.
+
+Each live event is encoded once. A separate writer for each viewer limits a
+send to one second. A full 512-event queue or send timeout closes that socket
+with code 1013. Uvicorn's native ping/pong heartbeat detects silent connections.
+Disconnect cleanup updates `live.active_viewer_count(match_id)`.
+
+On WebSocket connections, the sixth legal `ball` is followed by `over_scored`
+(match, cycle, innings, over, runs and bucket) and `leaderboard` (matchId and
+the ranked array). A `match_reset` with `cycle_id` and `first_seq` precedes the
+first ball of a new cycle. These notifications are live only. After reconnecting,
+refresh the leaderboard and personal picks over REST.
 
 The simulator and live notifications currently run in one process. Multiple
 workers would each start a simulator and have separate subscribers. Scaling
@@ -107,8 +154,8 @@ requires one designated writer and shared event distribution.
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-The scoreboard and simulator tests run without PostgreSQL. To also run the API
-contract test, set `TEST_DATABASE_URL` to a test database where the account can
+The unit tests run without PostgreSQL. To include API and migration tests,
+set `TEST_DATABASE_URL` to a test database where the account can
 create schemas. With the Docker setup above, run these commands once the
 database is ready.
 
@@ -118,14 +165,12 @@ $env:TEST_DATABASE_URL = 'postgresql://krikbuzz:krikbuzz@127.0.0.1:5432/krikbuzz
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-The API test creates and removes its own schema. It checks signup, login,
-permissions, 61 concurrent deliveries, replay across a restart of the demo,
-and a second application startup.
+Database tests create and remove isolated schemas. They cover permissions,
+concurrent deliveries and picks, locks, scoring with extras, migration of
+existing scores and cycle resets. WebSocket tests cover an overlapping replay,
+deduplication, serialization and slow socket cleanup.
 
 ## Remaining challenge work
 
-Predictions and chat have tables only. The prediction uniqueness key currently
-uses user, match, innings and over as specified. Before enabling predictions
-on repeated demos, include the cycle in that key so a fan can predict the
-same over in a later cycle. Leaderboards, AI commentary, moderation, match
-Q&A and the full mobile interface are still ahead.
+Fan chat, AI commentary, moderation, match Q&A and the full mobile interface
+are still ahead.

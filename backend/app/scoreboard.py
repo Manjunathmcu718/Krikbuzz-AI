@@ -9,6 +9,16 @@ def format_overs(legal_balls: int) -> str:
     return f"{overs}.{balls}"
 
 
+def innings_finished(match, balls, score) -> bool:
+    """Use the same innings boundary for the simulator and prediction window."""
+    if score["legal_balls"] >= match["max_overs"] * 6 or score["wickets"] >= 10:
+        return True
+    if match["current_innings"] == 2:
+        first_total = sum(b["total_runs"] for b in balls if b["innings"] == 1)
+        return score["runs"] > first_total
+    return False
+
+
 def calculate_scoreboard(
     balls: Iterable[Mapping[str, Any]], *, cycle_id: int, innings: int
 ) -> dict:

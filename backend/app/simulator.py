@@ -7,7 +7,8 @@ import random
 import asyncpg
 
 from .database import cycle_balls
-from .scoreboard import calculate_scoreboard
+from .predictions import leaderboard, score_over
+from .scoreboard import calculate_scoreboard, innings_finished
 
 logger = logging.getLogger(__name__)
 
@@ -42,13 +43,8 @@ def next_delivery(match, balls) -> dict:
     cycle = match["cycle_id"]
     innings = match["current_innings"]
     score = calculate_scoreboard(balls, cycle_id=cycle, innings=innings)
-    finished = score["legal_balls"] >= match["max_overs"] * 6 or score["wickets"] >= 10
-    if innings == 2:
-        first_total = sum(b["total_runs"] for b in balls if b["innings"] == 1)
-        finished = finished or score["runs"] > first_total
-
     # Keep the final score visible until the first delivery of the next innings.
-    if finished:
+    if innings_finished(match, balls, score):
         if innings == 2:
             cycle += 1
             innings = 1
@@ -87,8 +83,8 @@ def next_delivery(match, balls) -> dict:
     }
 
 
-async def bowl(pool: asyncpg.Pool, feeds, match_id: str) -> dict | None:
-    async with pool.acquire() as conn, conn.transaction():
+async def store_delivery(conn: asyncpg.Connection, match_id: str):
+    async with conn.transaction():
         # Lock before reading the score and allocating seq. All writers take this lock.
         match = await conn.fetchrow("SELECT * FROM matches WHERE id = $1 FOR UPDATE", match_id)
         if match is None:
@@ -117,10 +113,36 @@ async def bowl(pool: asyncpg.Pool, feeds, match_id: str) -> dict | None:
             ball["batsman"], ball["bowler"],
         )
 
-    # Only committed balls are visible to live clients.
-    created = dict(row)
-    await feeds[match_id].publish(created)
-    return created
+        scored = None
+        if row["is_legal"] and row["ball_in_over"] == 6:
+            scored = await score_over(conn, row)
+        return dict(row), row["cycle_id"] != match["cycle_id"], scored
+
+
+async def bowl(pool: asyncpg.Pool, feeds, match_id: str) -> dict | None:
+    feed = feeds[match_id]
+    async with feed.write_lock, pool.acquire() as conn:
+        result = await store_delivery(conn, match_id)
+        if result is None:
+            return None
+        created, reset, scored = result
+        # Commit first, then enqueue synchronously. No socket or API waits here.
+        if reset:
+            feed.publish({
+                "type": "match_reset", "matchId": match_id,
+                "cycle_id": created["cycle_id"], "first_seq": created["seq"],
+            })
+        feed.publish({"type": "ball", **created})
+        if scored and feed.viewers:
+            feed.publish(scored)
+            try:
+                board = await leaderboard(conn, match_id)
+            except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
+                # A failed refresh must not turn a committed delivery into a failed POST.
+                logger.exception("Leaderboard refresh failed for %s", match_id)
+            else:
+                feed.publish({"type": "leaderboard", "matchId": match_id, "leaderboard": board})
+        return created
 
 
 async def run_simulator(pool: asyncpg.Pool, feeds, interval: float) -> None:

@@ -1,6 +1,9 @@
-"""Keep just the newest ball in memory. PostgreSQL holds the replay history."""
+"""One ordered queue and one writer per viewer. PostgreSQL holds the replay history."""
 
 import asyncio
+import json
+from collections import defaultdict
+from contextlib import suppress
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
@@ -9,47 +12,87 @@ from .database import balls_since
 
 router = APIRouter()
 REPLAY_BATCH_SIZE = 250
+QUEUE_CAPACITY = 512
+SEND_TIMEOUT = 1.0
+
+
+def encode(event: dict) -> str:
+    return json.dumps(jsonable_encoder(event), separators=(",", ":"))
+
+
+class Viewer:
+    def __init__(self, socket: WebSocket, since: int):
+        self.socket = socket
+        self.last_sent_seq = since
+        self.buffering = True
+        self.first_buffered_seq = None
+        self.queue = asyncio.Queue(maxsize=QUEUE_CAPACITY)
+        self.overflowed = False
+
+    async def send(self, seq: int | None, payload: str):
+        if self.overflowed:
+            raise TimeoutError("Viewer fell behind")
+        # Only balls advance the reconnect cursor. Control events have no seq.
+        if seq is not None and seq <= self.last_sent_seq:
+            return
+        async with asyncio.timeout(SEND_TIMEOUT):
+            await self.socket.send_text(payload)
+        if seq is not None:
+            self.last_sent_seq = seq
 
 
 class MatchFeed:
     def __init__(self):
-        self.latest = None
-        self.changed = asyncio.Condition()
+        self.viewers = set()
+        # Keep publication in commit order even when multiple admin calls race.
+        self.write_lock = asyncio.Lock()
 
-    async def publish(self, ball: dict):
-        async with self.changed:
-            if self.latest is None or ball["seq"] > self.latest["seq"]:
-                self.latest = ball
-                self.changed.notify_all()
+    def publish(self, event: dict):
+        if not self.viewers:
+            return
+        seq = event.get("seq")
+        message = (seq, encode(event))
+        for viewer in self.viewers:
+            if viewer.buffering and viewer.first_buffered_seq is None and seq is not None:
+                viewer.first_buffered_seq = seq
+            try:
+                viewer.queue.put_nowait(message)
+            except asyncio.QueueFull:
+                # The writer closes this socket. It can reconnect using its last seq.
+                viewer.overflowed = True
 
-    async def after(self, seq: int) -> dict:
-        async with self.changed:
-            await self.changed.wait_for(
-                lambda: self.latest is not None and self.latest["seq"] > seq
-            )
-            return self.latest
+
+feeds = defaultdict(MatchFeed)
 
 
-async def stream_balls(socket: WebSocket, match_id: str, since: int):
-    pool = socket.app.state.pool
-    feed = socket.app.state.feeds[match_id]
-    replay = True
+def active_viewer_count(match_id: str) -> int:
+    feed = feeds.get(match_id)
+    return len(feed.viewers) if feed else 0
+
+
+async def replay(viewer: Viewer, match_id: str):
+    pool = viewer.socket.app.state.pool
     while True:
-        if replay:
-            batch = await balls_since(pool, match_id, since, limit=REPLAY_BATCH_SIZE)
-            replay = len(batch) == REPLAY_BATCH_SIZE
-        else:
-            latest = await feed.after(since)
-            if latest["seq"] > since + 1:
-                # Another ball arrived during replay or a slow socket write.
-                # Resume from the database instead of skipping the gap.
-                replay = True
-                continue
-            batch = [latest]
-
+        batch = await balls_since(pool, match_id, viewer.last_sent_seq, limit=REPLAY_BATCH_SIZE)
         for ball in batch:
-            await socket.send_json({"type": "ball", **jsonable_encoder(ball)})
-            since = ball["seq"]
+            # From here the queue already has the ball and any surrounding
+            # events, e.g. a match_reset immediately before the first ball.
+            if viewer.first_buffered_seq is not None and ball["seq"] >= viewer.first_buffered_seq:
+                return
+            await viewer.send(ball["seq"], encode({"type": "ball", **ball}))
+        if len(batch) < REPLAY_BATCH_SIZE:
+            return
+
+
+async def stream_balls(viewer: Viewer, match_id: str):
+    await replay(viewer, match_id)
+    while not viewer.queue.empty():
+        await viewer.send(*viewer.queue.get_nowait())
+    # No await between the empty check and the switch. The same FIFO stays in use.
+    viewer.buffering = False
+    while True:
+        seq, payload = await viewer.queue.get()
+        await viewer.send(seq, payload)
 
 
 @router.websocket("/ws")
@@ -63,12 +106,21 @@ async def websocket_feed(
         return
 
     await socket.accept()
-    # Listen for disconnects even when the feed is idle.
+    feed = feeds[match_id]
+    viewer = Viewer(socket, since)
+    feed.viewers.add(viewer)  # Register before issuing the first replay SELECT.
     try:
         async with asyncio.TaskGroup() as tasks:
-            sender = tasks.create_task(stream_balls(socket, match_id, since))
+            sender = tasks.create_task(stream_balls(viewer, match_id))
+            # Uvicorn handles ping/pong and reports a disconnect on heartbeat timeout.
             while (await socket.receive())["type"] != "websocket.disconnect":
                 pass
             sender.cancel()
+    except* TimeoutError:
+        with suppress(TimeoutError, WebSocketDisconnect, RuntimeError, OSError):
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await socket.close(code=1013)
     except* WebSocketDisconnect:
         pass
+    finally:
+        feed.viewers.discard(viewer)
