@@ -1,0 +1,77 @@
+import asyncio
+from collections import defaultdict
+from contextlib import asynccontextmanager, suppress
+
+import asyncpg
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+
+from . import auth, live
+from .config import Settings
+from .database import balls_since, cycle_balls, initialize
+from .scoreboard import calculate_scoreboard
+from .simulator import bowl, run_simulator
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = Settings()
+    app.state.settings = settings
+    app.state.feeds = defaultdict(live.MatchFeed)
+    async with asyncpg.create_pool(
+        settings.database_url, min_size=1, max_size=10, command_timeout=10
+    ) as pool:
+        app.state.pool = pool
+        await initialize(pool, settings)
+        simulator = asyncio.create_task(
+            run_simulator(pool, app.state.feeds, settings.demo_ball_interval_sec),
+            name="demo-simulator",
+        )
+        try:
+            yield
+        finally:
+            simulator.cancel()
+            with suppress(asyncio.CancelledError):
+                await simulator
+
+
+app = FastAPI(title="Krikbuzz Live", lifespan=lifespan)
+app.include_router(auth.router)
+app.include_router(live.router)
+
+
+@app.get("/api/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/matches")
+async def matches(request: Request):
+    result = []
+    async with request.app.state.pool.acquire() as conn:
+        # Both reads must see the same innings even if the simulator rolls over.
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            for match in await conn.fetch("SELECT * FROM matches ORDER BY id"):
+                balls = await cycle_balls(conn, match)
+                score = calculate_scoreboard(
+                    balls, cycle_id=match["cycle_id"], innings=match["current_innings"]
+                )
+                result.append({**dict(match), "scoreboard": score})
+    return result
+
+
+@app.get("/api/matches/{match_id}/balls")
+async def history(
+    match_id: str, request: Request, since: int = Query(default=0, ge=0, le=2147483647)
+):
+    pool = request.app.state.pool
+    if not await pool.fetchval("SELECT 1 FROM matches WHERE id = $1", match_id):
+        raise HTTPException(404, "Match not found")
+    return {"balls": await balls_since(pool, match_id, since)}
+
+
+@app.post("/api/matches/{match_id}/simulate", dependencies=[Depends(auth.require_admin)])
+async def simulate(match_id: str, request: Request):
+    created = await bowl(request.app.state.pool, request.app.state.feeds, match_id)
+    if created is None:
+        raise HTTPException(404, "Match not found")
+    return created

@@ -1,0 +1,135 @@
+"""The timer and the admin route use the same transactional delivery writer."""
+
+import asyncio
+import logging
+import random
+
+import asyncpg
+
+from .database import cycle_balls
+from .scoreboard import calculate_scoreboard
+
+logger = logging.getLogger(__name__)
+
+# Batting order. The last five players in each XI take turns bowling.
+INDIA = (
+    "Yashasvi Jaiswal", "Shubman Gill", "Suryakumar Yadav", "Tilak Varma",
+    "Rishabh Pant", "Rinku Singh", "Hardik Pandya", "Axar Patel",
+    "Kuldeep Yadav", "Arshdeep Singh", "Jasprit Bumrah",
+)
+AUSTRALIA = (
+    "Travis Head", "Mitchell Marsh", "Josh Inglis", "Glenn Maxwell",
+    "Marcus Stoinis", "Tim David", "Pat Cummins", "Sean Abbott",
+    "Adam Zampa", "Mitchell Starc", "Josh Hazlewood",
+)
+
+
+def striker_for(squad, balls):
+    """Replay strike changes so a restart needs no saved player state."""
+    striker, partner, next_in = 0, 1, 2
+    for ball in balls:
+        if ball["is_wicket"]:
+            striker = next_in
+            next_in += 1
+        elif ball["runs_off_bat"] % 2:
+            striker, partner = partner, striker
+        if ball["ball_in_over"] == 6:
+            striker, partner = partner, striker
+    return squad[striker]
+
+
+def next_delivery(match, balls) -> dict:
+    cycle = match["cycle_id"]
+    innings = match["current_innings"]
+    score = calculate_scoreboard(balls, cycle_id=cycle, innings=innings)
+    finished = score["legal_balls"] >= match["max_overs"] * 6 or score["wickets"] >= 10
+    if innings == 2:
+        first_total = sum(b["total_runs"] for b in balls if b["innings"] == 1)
+        finished = finished or score["runs"] > first_total
+
+    # Keep the final score visible until the first delivery of the next innings.
+    if finished:
+        if innings == 2:
+            cycle += 1
+            innings = 1
+        else:
+            innings = 2
+        balls = []
+        legal_balls = 0
+    else:
+        legal_balls = score["legal_balls"]
+
+    batting, fielding = (INDIA, AUSTRALIA) if innings == 1 else (AUSTRALIA, INDIA)
+    over, position = divmod(legal_balls, 6)
+    outcome = random.choices(
+        [0, 1, 2, 3, 4, 6, "wicket", "wide", "noball"],
+        weights=[29, 33, 10, 1, 12, 5, 5, 3, 2],
+    )[0]
+    extra = outcome if outcome in ("wide", "noball") else None
+    bat_runs = outcome if isinstance(outcome, int) else 0
+    if extra == "noball":
+        bat_runs = random.choice([0, 0, 1, 2, 4, 6])
+    extra_runs = 1 if extra else 0
+
+    return {
+        "cycle_id": cycle,
+        "innings": innings,
+        "over_num": over,
+        "ball_in_over": 0 if extra else position + 1,
+        "is_legal": extra is None,
+        "extra_type": extra,
+        "runs_off_bat": bat_runs,
+        "extra_runs": extra_runs,
+        "total_runs": bat_runs + extra_runs,
+        "is_wicket": outcome == "wicket",
+        "batsman": striker_for(batting, (b for b in balls if b["innings"] == innings)),
+        "bowler": fielding[-1 - (over % 5)],
+    }
+
+
+async def bowl(pool: asyncpg.Pool, feeds, match_id: str) -> dict | None:
+    async with pool.acquire() as conn, conn.transaction():
+        # Lock before reading the score and allocating seq. All writers take this lock.
+        match = await conn.fetchrow("SELECT * FROM matches WHERE id = $1 FOR UPDATE", match_id)
+        if match is None:
+            return None
+        balls = await cycle_balls(conn, match)
+        ball = next_delivery(match, balls)
+        seq = await conn.fetchval(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM balls WHERE match_id = $1", match_id
+        )
+        if ball["cycle_id"] != match["cycle_id"] or ball["innings"] != match["current_innings"]:
+            await conn.execute(
+                "UPDATE matches SET cycle_id = $2, current_innings = $3 WHERE id = $1",
+                match_id, ball["cycle_id"], ball["innings"],
+            )
+        row = await conn.fetchrow(
+            """
+            INSERT INTO balls (
+                match_id, seq, cycle_id, innings, over_num, ball_in_over, is_legal,
+                extra_type, runs_off_bat, extra_runs, total_runs, is_wicket, batsman, bowler
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            RETURNING *
+            """,
+            match_id, seq, ball["cycle_id"], ball["innings"], ball["over_num"],
+            ball["ball_in_over"], ball["is_legal"], ball["extra_type"], ball["runs_off_bat"],
+            ball["extra_runs"], ball["total_runs"], ball["is_wicket"],
+            ball["batsman"], ball["bowler"],
+        )
+
+    # Only committed balls are visible to live clients.
+    created = dict(row)
+    await feeds[match_id].publish(created)
+    return created
+
+
+async def run_simulator(pool: asyncpg.Pool, feeds, interval: float) -> None:
+    loop = asyncio.get_running_loop()
+    while True:
+        started = loop.time()
+        try:
+            await bowl(pool, feeds, "demo")
+        except Exception:
+            logger.exception("Demo delivery failed. Retrying on the next tick.")
+        # Include DB time in the interval. Cancellation still propagates on shutdown.
+        await asyncio.sleep(max(0, interval - (loop.time() - started)))
