@@ -77,6 +77,44 @@ client routes, the API, docs and WebSocket on one origin. The browser chooses
 absolute WebSocket URL ending in `/ws` before building. Keep all secrets on
 the server.
 
+## Deployment
+
+Build from the repository root with `docker build -t krikbuzz-ai .`. Deploy
+**one always-on replica** with WebSocket support and a health probe at
+`/api/health`. Keep `--workers 1` and avoid overlapping replicas during
+rollouts. Each process starts a simulator and owns its WebSocket hub and rate
+limits. Additional processes would bowl extra deliveries and split fan updates.
+
+Set secrets in the host's runtime environment. The image builds the frontend
+for the same origin and excludes local environment files.
+
+| Runtime variables | Configuration |
+| --- | --- |
+| `DATABASE_URL` | Required. Use a reachable PostgreSQL database with migration permissions. For [Supabase Session mode](https://supabase.com/docs/guides/database/connecting-to-postgres#shared-pooler-session-mode), use port `5432`, URL-encode the password and append `?sslmode=require`. |
+| `JWT_SECRET` | Required. Keep a strong random value stable across restarts. |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Required. Startup seeds the admin only when the email is absent. |
+| `PORT`, `DEMO_BALL_INTERVAL_SEC` | Optional. Default port `8000`. Delivery interval defaults to `2.5` seconds and is capped at `3`. |
+| `GEMINI_API_KEY`, `GEMINI_MODEL`, `MISTRAL_API_KEY`, `MISTRAL_MODEL`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Optional. Incomplete key/model pairs are skipped. Local fallbacks work with all six unset. |
+
+The settings also accept `GROQ_API_KEY` and `OPENAI_API_KEY`. The current
+LLM client leaves both unused.
+
+**Proxy trust matters.** The container uses `--proxy-headers` and
+`--forwarded-allow-ips="*"`. Restrict inbound traffic to a [trusted reverse
+proxy](https://uvicorn.dev/deployment/#trust-everything) that replaces incoming
+`X-Forwarded-For` and `X-Forwarded-Proto` headers. Ask AI uses
+`request.client.host` for its IP limit. Chat limits each user per match.
+
+After deployment, set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in your local shell
+and replace the example host below. The [contract check](#end-to-end-checks-against-a-running-server)
+creates persistent demo data. Record live performance metrics only from the
+deployed HTTPS/WSS checks.
+
+```powershell
+.\.venv\Scripts\python.exe tests\contract_test.py --base-url https://your-host.example
+.\.venv\Scripts\python.exe tests\load_test_ws.py --url wss://your-host.example
+```
+
 ## Try the match centre
 
 - **Feed** shows the newest balls first. Expand Scorecard on a phone to view
@@ -340,16 +378,10 @@ Both scripts print Markdown tables and exit nonzero on failure.
 .\.venv\Scripts\python.exe tests\load_test_ws.py --url ws://127.0.0.1:8000
 ```
 
-For a deployment, replace the example domain and set `ADMIN_EMAIL` and
-`ADMIN_PASSWORD` in the environment. The contract script also accepts
+For HTTPS/WSS commands, see [Deployment](#deployment). The contract script also accepts
 `--admin-email` and `--admin-password`. Prefer the environment so credentials
 stay out of shell history. Explicit flags take precedence, followed by the
 environment, then the optional `--env-file`.
-
-```powershell
-.\.venv\Scripts\python.exe tests\contract_test.py --base-url https://your-host.example
-.\.venv\Scripts\python.exe tests\load_test_ws.py --url wss://your-host.example
-```
 
 The contract run changes the selected demo. It creates two unique fans, bowls
 one admin delivery, submits a prediction and posts one public chat message.
