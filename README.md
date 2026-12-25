@@ -6,6 +6,27 @@ predict over totals, chat and compete on a leaderboard.
 An admin can bowl an extra delivery on demand. The React match centre works
 on phones and desktops and keeps the latest scorecard available offline.
 
+## Live deployment and verification
+
+Live: [https://krikbuzz-ai-production.up.railway.app](https://krikbuzz-ai-production.up.railway.app)
+
+On 25 Dec 2026, `/api/health` returned `ok`. Production contract tests: **17 passed, 3 failed**. Admin login and admin simulate failed because admin credentials were not supplied; repeat prediction returned 409 for a different reason than duplicate, so the UNIQUE constraint was not verified by this run.
+
+The production WebSocket test connected 50/50 viewers. Values below are inter-client arrival spreads, not end-to-end latency. All 4/4 live deliveries met the 1000 ms limit.
+
+| Ball seq | Clients | Min ms | p50 ms | p95 ms | Max ms | Result |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 31770 | 50/50 | 0.00 | 23.92 | 37.52 | 38.90 | PASS |
+| 31771 | 50/50 | 0.00 | 2.83 | 7.70 | 10.69 | PASS |
+| 31772 | 50/50 | 0.00 | 3.05 | 6.08 | 9.07 | PASS |
+| 31779 | 50/50 | 0.00 | 10.17 | 14.31 | 23.60 | PASS |
+
+Reconnect: 12s offline since seq 31772; missed 31773..31776; replayed 4/4, 0 gaps, 0 duplicates, live seq 31779 (PASS).
+
+Local pytest: 32 passed, 27 skipped, 1 warning in 2.19s; the warning was a pytest cache write permission error. Railway logs showed Gemini timeouts, 429s, 503s and an invalid answer; live Gemini commentary health remains unverified.
+
+Behind Railway's public HTTP edge, `--forwarded-allow-ips=*` lets Uvicorn honor forwarded headers. The edge overwrites `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-For`, and `X-Real-IP`, and Railway does not publish a fixed proxy IP range. Internal `*.railway.internal` traffic bypasses this scrubbing, so trust depends on the single-service topology and must be reassessed if it changes.
+
 ## Setup from a fresh clone
 
 Use Python 3.11+, Node.js 22.12+ and PostgreSQL 13+. Run these PowerShell
