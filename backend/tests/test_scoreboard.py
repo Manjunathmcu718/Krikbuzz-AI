@@ -47,6 +47,7 @@ def test_extras_do_not_advance_over(extra, bat):
     assert result["overs"] == "0.1"
     assert result["legal_balls"] == 1
     assert result["batsmen"]["Gill"]["runs"] == 1 + bat
+    assert result["batsmen"]["Gill"]["balls"] == (1 if extra == "wide" else 2)
     assert result["bowlers"]["Starc"]["runs"] == 2 + bat
     assert result["bowlers"]["Starc"]["overs"] == "0.1"
 

@@ -14,7 +14,7 @@ from .match_stats import innings_stats
 from .scoreboard import calculate_scoreboard, innings_finished
 
 router = APIRouter(tags=["match AI"])
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 COMMENTARY_PROMPT = (
     "Write one cricket commentary sentence of at most 25 words about this delivery. "
     "Use only the JSON, the supplied player names and the exact ball outcome. "

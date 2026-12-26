@@ -10,7 +10,7 @@ on phones and desktops and keeps the latest scorecard available offline.
 
 Live: [https://krikbuzz-ai-production.up.railway.app](https://krikbuzz-ai-production.up.railway.app)
 
-On 25 Dec 2026, `/api/health` returned `ok`. Production contract tests: **17 passed, 3 failed**. Admin login and admin simulate failed because admin credentials were not supplied; repeat prediction returned 409 for a different reason than duplicate, so the UNIQUE constraint was not verified by this run.
+On 26 Dec 2026, the live contract run reported **18 passed, 2 failed**: admin login and admin simulate lacked credentials. Repeat prediction returned 409 with `You already predicted this over in this cycle.`; the sixth abusive chat attempt returned 429 before moderation. A catalog query confirmed `UNIQUE (user_id, match_id, cycle_id, innings, over_num)` on predictions. After deployment, `/api/health` returned `ok`.
 
 The production WebSocket test connected 50/50 viewers. Values below are inter-client arrival spreads, not end-to-end latency. All 4/4 live deliveries met the 1000 ms limit.
 
@@ -23,7 +23,7 @@ The production WebSocket test connected 50/50 viewers. Values below are inter-cl
 
 Reconnect: 12s offline since seq 31772; missed 31773..31776; replayed 4/4, 0 gaps, 0 duplicates, live seq 31779 (PASS).
 
-Local pytest: 32 passed, 27 skipped, 1 warning in 2.19s; the warning was a pytest cache write permission error. Railway logs showed Gemini timeouts, 429s, 503s and an invalid answer; live Gemini commentary health remains unverified.
+Local pytest (`-rs -p no:cacheprovider`): **35 passed, 27 skipped**; the skipped DB-backed tests require `TEST_DATABASE_URL`. Unit tests for empty innings, wide/no-ball over math, 10/3 scoring, replay deduplication, commentary throttling and provider cooldown passed. The new commentary gate allows at most one generation per 15 seconds while viewers are present and backs off 30 seconds on 429/503. Historical Railway logs showed Gemini failures; live model-generated commentary after this change still needs verification.
 
 Behind Railway's public HTTP edge, `--forwarded-allow-ips=*` lets Uvicorn honor forwarded headers. The edge overwrites `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-For`, and `X-Real-IP`, and Railway does not publish a fixed proxy IP range. Internal `*.railway.internal` traffic bypasses this scrubbing, so trust depends on the single-service topology and must be reassessed if it changes.
 

@@ -10,7 +10,7 @@ import httpx
 
 from .config import Settings
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 PROVIDER_TIMEOUT = 4.0
 CHAT_URLS = {
     "mistral": "https://api.mistral.ai/v1/chat/completions",
