@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 from urllib.parse import quote
 
@@ -20,6 +21,7 @@ CHAT_URLS = {
 class LLMClient:
     def __init__(self, settings: Settings, http: httpx.AsyncClient):
         self.http = http
+        self.cooldowns = {}
         self.providers = (
             ("gemini", settings.gemini_api_key, settings.gemini_model),
             ("mistral", settings.mistral_api_key, settings.mistral_model),
@@ -36,6 +38,8 @@ class LLMClient:
         validate: Callable[[str], bool] | None = None,
     ) -> str:
         for name, key, model in self.providers:
+            if self.cooldowns.get(name, 0) > time.monotonic():
+                continue
             if not key.strip() or not model.strip():
                 logger.info("LLM %s skipped (unconfigured)", name)
                 continue
@@ -46,12 +50,14 @@ class LLMClient:
                         name, key.strip(), model.strip(), system, prompt, temperature
                     )
                 if not text or (validate and not validate(text)):
-                    logger.warning("LLM %s returned an invalid answer", name)
+                    logger.warning("LLM %s returned an invalid answer (%s)", name, "empty" if not text else "validation")
                     continue
             except (TimeoutError, httpx.TimeoutException):
                 logger.warning("LLM %s timeout", name)
             except httpx.HTTPStatusError as exc:
                 logger.warning("LLM %s HTTP %d", name, exc.response.status_code)
+                if exc.response.status_code in (429, 503):
+                    self.cooldowns[name] = time.monotonic() + 30.0
             except Exception:
                 # Exception strings and response bodies can contain sensitive data.
                 logger.warning("LLM %s request or response failed", name)

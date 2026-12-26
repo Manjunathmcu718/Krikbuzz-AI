@@ -122,6 +122,7 @@ class MatchAI:
         self.pool = pool
         self.llm = llm
         self.tasks = set()
+        self.next_commentary_at = 0.0
 
     def start(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -148,12 +149,15 @@ class MatchAI:
 
         template = ball_description(ball)
         line = template
-        if watching:
+        if watching and asyncio.get_running_loop().time() >= self.next_commentary_at:
+            self.next_commentary_at = asyncio.get_running_loop().time() + 15.0
             facts = commentary_facts(ball, score)
             line = await generate(
                 self.llm, COMMENTARY_PROMPT, facts, template, temperature=0.2,
                 valid=lambda text: valid_comment(text, facts, template),
             )
+            if line != template:
+                logger.info("Accepted AI commentary for seq %s", ball["seq"])
         async with asyncio.timeout(3):
             await self.pool.execute(
                 "UPDATE balls SET commentary = $1 WHERE match_id = $2 AND seq = $3",

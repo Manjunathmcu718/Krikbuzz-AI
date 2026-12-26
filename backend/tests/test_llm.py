@@ -106,3 +106,19 @@ async def test_partial_configuration_and_broken_callback_do_not_crash(settings, 
     request.assert_not_called()
     assert result == ""
     assert "private callback data" not in caplog.text
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_transient_status_cools_down_provider(settings, status):
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(status)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = LLMClient(settings, http)
+        client.providers = (("gemini", "key", "model"),)
+        assert await client.complete("sys", "prompt", fallback=lambda: "local") == "local"
+        assert await client.complete("sys", "prompt", fallback=lambda: "local") == "local"
+        assert len(requests) == 1
+        client.cooldowns["gemini"] = 0
+        assert await client.complete("sys", "prompt", fallback=lambda: "local") == "local"
+        assert len(requests) == 2

@@ -301,3 +301,26 @@ async def test_failed_commentary_update_does_not_break_delivery(client, caplog):
     rows = (await client.get(BASE + "/balls")).json()["balls"]
     assert [b["seq"] for b in rows] == [1, 2]
     assert rows[0]["commentary"] is None and rows[1]["commentary"]
+
+async def test_commentary_throttle_publishes_templates_between_calls(monkeypatch):
+    from app import ai
+    events = []
+    pool = SimpleNamespace(execute=AsyncMock())
+    feed = SimpleNamespace(publish=events.append)
+    monkeypatch.setattr(ai, "calculate_scoreboard", lambda *args, **kwargs: {})
+    monkeypatch.setattr(ai, "innings_finished", lambda *args: False)
+    monkeypatch.setattr(ai.live, "active_viewer_count", lambda match_id: 1)
+    monkeypatch.setattr(ai, "ball_description", lambda ball: "template")
+    monkeypatch.setattr(ai, "commentary_facts", lambda *args: {})
+    generate = AsyncMock(return_value="generated")
+    monkeypatch.setattr(ai, "generate", generate)
+    engine = ai.MatchAI(pool, object())
+    ball = {"match_id": "demo", "cycle_id": 1, "innings": 1, "seq": 1}
+    await engine.after_ball(feed, {}, [ball])
+    ball["seq"] = 2
+    await engine.after_ball(feed, {}, [ball])
+    assert generate.await_count == 1
+    assert [event["text"] for event in events] == ["generated", "template"]
+    engine.next_commentary_at = 0
+    await engine.after_ball(feed, {}, [ball])
+    assert generate.await_count == 2
