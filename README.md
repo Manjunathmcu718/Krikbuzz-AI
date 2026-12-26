@@ -23,7 +23,7 @@ The production WebSocket test connected 50/50 viewers. Values below are inter-cl
 
 Reconnect: 12s offline since seq 31772; missed 31773..31776; replayed 4/4, 0 gaps, 0 duplicates, live seq 31779 (PASS).
 
-Local pytest (`-rs -p no:cacheprovider`): **35 passed, 27 skipped**; the skipped DB-backed tests require `TEST_DATABASE_URL`. Unit tests for empty innings, wide/no-ball over math, 10/3 scoring, replay deduplication, commentary throttling and provider cooldown passed. The new commentary gate allows at most one generation per 15 seconds while viewers are present and backs off 30 seconds on 429/503. Historical Railway logs showed Gemini failures; live model-generated commentary after this change still needs verification.
+Local pytest (`-rs -p no:cacheprovider`): **35 passed, 27 skipped**; the skipped DB-backed tests require `TEST_DATABASE_URL`. Unit tests for empty innings, wide/no-ball over math, 10/3 scoring, replay deduplication, commentary throttling and provider cooldown passed. The new commentary gate allows at most one generation per 15 seconds while viewers are present and backs off 30 seconds on 429/503. Historical Railway logs showed Gemini failures; one live Gemini answer was accepted for seq 91333 and shown in the API and feed; sustained reliability remains unverified.
 
 Behind Railway's public HTTP edge, `--forwarded-allow-ips=*` lets Uvicorn honor forwarded headers. The edge overwrites `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-For`, and `X-Real-IP`, and Railway does not publish a fixed proxy IP range. Internal `*.railway.internal` traffic bypasses this scrubbing, so trust depends on the single-service topology and must be reassessed if it changes.
 

@@ -21,7 +21,7 @@ The API serves authentication, scorecard, predictions, chat and grounded match q
 
 A reconnecting fan supplies its last monotonic `seq` via `since`. The server buffers live events while querying missed balls, replays them and deduplicates overlap before the live tail. The live test replayed 4/4 after 12 seconds offline with no gaps or duplicates; the replay overlap unit test passed.
 
-Match-question context is computed from database statistics and supplied to a grounding prompt and validator. Unsupported answers fall back to refusal. Commentary is asynchronous and throttled to at most one generation per 15 seconds, with a 30-second provider cooldown after 429/503. Template fallback keeps the feed usable; live model-generated commentary after this change remains unverified.
+Match-question context is computed from database statistics and supplied to a grounding prompt and validator. Unsupported answers fall back to refusal. Commentary is asynchronous and throttled to at most one generation per 15 seconds, with a 30-second provider cooldown after 429/503. Template fallback keeps the feed usable; one Gemini-generated line was accepted, persisted and shown in the feed at seq 91333; sustained reliability remains unverified.
 
 ## Trade-offs and scaling
 
