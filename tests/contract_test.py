@@ -6,6 +6,7 @@ import re
 import secrets
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from uuid import uuid4
 
@@ -152,6 +153,7 @@ class Contract:
     def duplicate(self):
         require(self.pick is not None, "No successful pick to repeat")
         response = expect(self.predict(self.pick), 409)
+        print(f"Repeat prediction raw JSON: {response.text}")
         require("already predicted" in response.json()["detail"].lower(),
                 "Got 409 for a different reason than duplicate")
         return "409, duplicate"
@@ -203,14 +205,15 @@ class Contract:
         return "422, moderation"
 
     def rate_limit(self):
-        # Rejections consume slots. This avoids five public posts and avoids
-        # timing the rate limiter against variable model response times.
+        # Test rate limiting before moderation with five clean posts and a sixth abusive attempt.
         start = time.monotonic()
-        for _ in range(5):
-            self.blocked_chat("B")
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            responses = list(executor.map(lambda _: self.chat("B", CLEAN), range(5)))
+        for response in responses:
+            expect(response, 200, 201)
         elapsed = time.monotonic() - start
         require(elapsed < 10, "Could not issue six attempts within 10s")
-        response = expect(self.chat("B", CLEAN), 429)
+        response = expect(self.chat("B", ABUSE), 429)
         retry = response.headers.get("Retry-After", "")
         require(retry.isdecimal() and 1 <= int(retry) <= 10, "Invalid Retry-After")
         return f"429 on attempt 6, Retry-After {int(retry)}s"
