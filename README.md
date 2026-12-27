@@ -6,26 +6,50 @@ predict over totals, chat and compete on a leaderboard.
 An admin can bowl an extra delivery on demand. The React match centre works
 on phones and desktops and keeps the latest scorecard available offline.
 
+[Open the live match](https://krikbuzz-ai-production.up.railway.app) · [Architecture](ARCHITECTURE.md) · [Run locally](#setup-from-a-fresh-clone)
+
 ## Live deployment and verification
 
-Live: [https://krikbuzz-ai-production.up.railway.app](https://krikbuzz-ai-production.up.railway.app)
+The screenshots show the same Railway delivery in desktop and mobile Chrome.
 
-On 26 Dec 2026, the live contract run reported **18 passed, 2 failed**: admin login and admin simulate lacked credentials. Repeat prediction returned 409 with `You already predicted this over in this cycle.`; the sixth abusive chat attempt returned 429 before moderation. A catalog query confirmed `UNIQUE (user_id, match_id, cycle_id, innings, over_num)` on predictions. After deployment, `/api/health` returned `ok`.
+| Desktop | Mobile |
+| --- | --- |
+| [![Desktop feed and scorecard](docs/screenshots/desktop.png)](docs/screenshots/desktop.png) | [![Mobile feed](docs/screenshots/mobile.png)](docs/screenshots/mobile.png) |
 
-The production WebSocket test connected 50/50 viewers. Values below are inter-client arrival spreads, not end-to-end latency. All 4/4 live deliveries met the 1000 ms limit.
+### Results on 27 December 2026
+
+| Check | Observed result |
+| --- | --- |
+| Local PostgreSQL and API tests | **77/77 passed**, no skips. The earlier 62/62 run preceded the new coverage. |
+| Frontend | **5/5 passed** |
+| Local HTTP contract | **20/20 passed**, including admin login and simulation |
+| Railway HTTP contract | **18 passed, 2 failed**. The runner lacked production admin credentials. Admin login and authorized simulation remain unverified. Anonymous and fan simulation returned 401 and 403. |
+| Railway simulator | Sequences 125197–125297, **0/100** stored intervals over 3 seconds. Median 2.000030 s, maximum 2.794401 s. |
+| Railway commentary | **101/101** had text. 38 fresh model responses, 38 unused model alternatives, 25 deterministic fallbacks. All 101 had viewers. |
+| Offline PWA | In a 390 × 844 Chrome viewport, an [offline reload](docs/screenshots/offline.png) restored 17/2 and 13 deliveries. Reconnect resumed from 125142 and reached 125146 with no page errors. |
+| Voice Ask | Simulated speech, permission denial and unsupported browsers passed. The deployed API answered a submitted transcript. Physical phone microphone testing remains open. |
+
+The Railway measurements above and below cover build `e64fe72`. The subsequent
+wording change prefers less recently used alternatives. The WebSocket test
+measures arrival spread from the first viewer receiving each ball.
 
 | Ball seq | Clients | Min ms | p50 ms | p95 ms | Max ms | Result |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| 31770 | 50/50 | 0.00 | 23.92 | 37.52 | 38.90 | PASS |
-| 31771 | 50/50 | 0.00 | 2.83 | 7.70 | 10.69 | PASS |
-| 31772 | 50/50 | 0.00 | 3.05 | 6.08 | 9.07 | PASS |
-| 31779 | 50/50 | 0.00 | 10.17 | 14.31 | 23.60 | PASS |
+| 125165 | 50/50 | 0.00 | 11.79 | 20.71 | 20.77 | PASS |
+| 125166 | 50/50 | 0.00 | 10.87 | 573.82 | 576.36 | PASS |
+| 125167 | 50/50 | 0.00 | 8.88 | 14.86 | 15.54 | PASS |
+| 125176 | 50/50 | 0.00 | 6.50 | 13.27 | 15.14 | PASS |
 
-Reconnect: 12s offline since seq 31772; missed 31773..31776; replayed 4/4, 0 gaps, 0 duplicates, live seq 31779 (PASS).
+After 12 seconds offline, the viewer resumed from 125167 and replayed
+**6/6** deliveries (125168–125173) in order with zero gaps or duplicates.
+All four measured live deliveries met the 1,000 ms spread target.
 
-Local pytest (`-rs -p no:cacheprovider`): **35 passed, 27 skipped**; the skipped DB-backed tests require `TEST_DATABASE_URL`. Unit tests for empty innings, wide/no-ball over math, 10/3 scoring, replay deduplication, commentary throttling and provider cooldown passed. The new commentary gate allows at most one generation per 15 seconds while viewers are present and backs off 30 seconds on 429/503. Historical Railway logs showed Gemini failures; one live Gemini answer was accepted for seq 91333 and shown in the API and feed; sustained reliability remains unverified.
+### How AI helped build and verify this project
 
-Behind Railway's public HTTP edge, `--forwarded-allow-ips=*` lets Uvicorn honor forwarded headers. The edge overwrites `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Forwarded-For`, and `X-Real-IP`, and Railway does not publish a fixed proxy IP range. Internal `*.railway.internal` traffic bypasses this scrubbing, so trust depends on the single-service topology and must be reassessed if it changes.
+Codex helped implement the simulator, replay queue, AI validation and tests.
+The verification scripts exercise the HTTP contract and 50 simultaneous
+viewers. A browser test checked the saved offline score against the displayed
+score and confirmed that reconnect resumed at the saved sequence.
 
 ## Setup from a fresh clone
 
@@ -57,8 +81,8 @@ commands from the repository root.
    ```
 
    System environment variables override the file. The AI keys can stay blank.
-   The simulator defaults to 2.5 seconds per delivery. Positive intervals above
-   3 seconds are capped at 3. Changing the admin password in the file after
+   The simulator defaults to 2 seconds per delivery. Larger values are capped
+   at 2 seconds to leave headroom for database latency. Changing the admin password in the file after
    initial seeding leaves the existing user's password intact.
 
 4. Start the API with **one worker**. Startup creates the tables, seeds the
@@ -114,17 +138,16 @@ for the same origin and excludes local environment files.
 | `DATABASE_URL` | Required. Use a reachable PostgreSQL database with migration permissions. For [Supabase Session mode](https://supabase.com/docs/guides/database/connecting-to-postgres#shared-pooler-session-mode), use port `5432`, URL-encode the password and append `?sslmode=require`. |
 | `JWT_SECRET` | Required. Keep a strong random value stable across restarts. |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Required. Startup seeds the admin only when the email is absent. |
-| `PORT`, `DEMO_BALL_INTERVAL_SEC` | Optional. Default port `8000`. Delivery interval defaults to `2.5` seconds and is capped at `3`. |
-| `GEMINI_API_KEY`, `GEMINI_MODEL`, `MISTRAL_API_KEY`, `MISTRAL_MODEL`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | Optional. Incomplete key/model pairs are skipped. Local fallbacks work with all six unset. |
-
-The settings also accept `GROQ_API_KEY` and `OPENAI_API_KEY`. The current
-LLM client leaves both unused.
+| `PORT`, `DEMO_BALL_INTERVAL_SEC` | Optional. Default port `8000`. Delivery interval defaults to `2` seconds and is capped at `2`. |
+| `GEMINI_API_KEY`, `GEMINI_MODEL`, `MISTRAL_API_KEY`, `MISTRAL_MODEL`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, `GROQ_API_KEY`, `GROQ_MODEL` | Optional. Incomplete pairs are skipped. Deterministic fallbacks work without credentials. |
 
 **Proxy trust matters.** The container uses `--proxy-headers` and
 `--forwarded-allow-ips="*"`. Restrict inbound traffic to a [trusted reverse
 proxy](https://uvicorn.dev/deployment/#trust-everything) that replaces incoming
 `X-Forwarded-For` and `X-Forwarded-Proto` headers. Ask AI uses
 `request.client.host` for its IP limit. Chat limits each user per match.
+Reassess proxy trust if adding services that can reach the container over
+Railway's internal network.
 
 After deployment, set `ADMIN_EMAIL` and `ADMIN_PASSWORD` in your local shell
 and replace the example host below. The [contract check](#end-to-end-checks-against-a-running-server)
@@ -134,7 +157,12 @@ deployed HTTPS/WSS checks.
 ```powershell
 .\.venv\Scripts\python.exe tests\contract_test.py --base-url https://your-host.example
 .\.venv\Scripts\python.exe tests\load_test_ws.py --url wss://your-host.example
+.\.venv\Scripts\python.exe tests\audit_demo.py --base-url https://your-host.example --intervals 300
 ```
+
+The read-only audit checks stored delivery timestamps and counts commentary
+sources. It excludes the newest 20 seconds to let background tasks finish.
+It exits nonzero for a missing line, broken sequence or gap above three seconds.
 
 ## Try the match centre
 
@@ -250,9 +278,13 @@ restart FastAPI after changing the settings. Keep keys out of Vite and Git.
 | 1 | [Gemini](https://ai.google.dev/api/generate-content) | `GEMINI_API_KEY` | `GEMINI_MODEL` |
 | 2 | [Mistral](https://docs.mistral.ai/api/endpoint/chat) | `MISTRAL_API_KEY` | `MISTRAL_MODEL` |
 | 3 | [OpenRouter](https://openrouter.ai/docs/api-reference/overview) | `OPENROUTER_API_KEY` | `OPENROUTER_MODEL` |
+| 4 | [Groq](https://console.groq.com/docs/openai) | `GROQ_API_KEY` | `GROQ_MODEL` |
 
 `backend/app/llm.py` reuses one asynchronous HTTP client. Each configured
-provider gets up to four seconds. A timeout, HTTP error (including 429) or
+provider gets four seconds and up to three simultaneous requests. Busy
+providers are skipped. For 429 and server errors, the client uses Retry-After,
+a structured retry delay or a 30-second default. Transport errors pause a
+provider for five seconds. HTTP 401, 403 and 404 pause it for five minutes. A timeout, HTTP error (including 429) or
 invalid answer advances to the next provider. For chat, configured providers
 receive the trimmed message and classification instructions. Logs omit chat
 text, credentials and provider response bodies.
@@ -271,8 +303,14 @@ restarts before the model responds. FastAPI keeps task references and drains
 them before closing the shared HTTP client and PostgreSQL pool.
 
 - The commentary model receives only the two players, runs, extras, wicket
-  flag and post-delivery score, wickets and overs. Its sentence is limited
-  to 25 words. A timeout or unsupported detail triggers a local template.
+  flag and post-delivery score, wickets and overs. Every watched ball tries
+  the provider chain. The app validates names, numbers, outcomes and length
+  (25 words maximum) and publishes one line. It prefers less recent wording.
+- The history endpoint exposes `commentary_source`. A fresh answer is
+  `model`. If providers fail, `variant` uses an unused alternative for the
+  same outcome with current names inserted and validated again. Each
+  outcome keeps at most 12 spares. A deterministic line is `fallback` or
+  `no_viewers`. Pending and historical rows can have a null source.
 - A completed innings triggers three highlights covering the final score,
   top batting performance and bowling or run rate. The same rule handles
   the over limit, ten wickets and a successful chase. PostgreSQL stores one
@@ -352,6 +390,10 @@ the ranked array). A `match_reset` with `cycle_id` and `first_seq` precedes the
 first ball of a new cycle. These notifications are live only. After reconnecting,
 refresh the leaderboard and personal picks over REST.
 
+The simulator uses monotonic deadlines and reserves one of ten database
+connections for timer writes. A slow leaderboard refresh runs independently
+after scoring commits. PostgreSQL outages can still cause longer intervals.
+
 The simulator and live notifications currently run in one process. Multiple
 workers would each start a simulator and have separate subscribers. Scaling
 requires one designated writer and shared event distribution.
@@ -405,9 +447,10 @@ stay out of shell history. Explicit flags take precedence, followed by the
 environment, then the optional `--env-file`.
 
 The contract run changes the selected demo. It creates two unique fans, bowls
-one admin delivery, submits a prediction and posts one public chat message.
-These records remain after the run. Fan B uses five locally blocked messages
-to fill its rate window, then checks that the sixth attempt returns 429.
+one admin delivery when authorized, submits a prediction and attempts six
+clean public chat posts. These records remain after the run. Fan B sends five
+concurrent clean messages, then checks that a sixth abusive attempt returns
+429 before moderation.
 If the final over is locked, the script waits for the next simulator cycle.
 
 The WebSocket run requires no credentials. It measures three live deliveries

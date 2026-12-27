@@ -355,6 +355,19 @@ async def test_validity_is_independent_of_fallback_wording():
         assert not valid_comment("Travis Head takes a single off Axar Patel.", facts, template)
 
 
+async def test_consecutive_dots_prefer_a_different_model_line(client, viewer, monkeypatch):
+    monkeypatch.setattr(simulator.random, "choices", lambda *args, **kwargs: [0])
+    first = "Josh Hazlewood bowls a dot ball to Yashasvi Jaiswal."
+    second = "Dot ball from Josh Hazlewood to Yashasvi Jaiswal."
+    app.state.llm.complete = AsyncMock(return_value=f"{first}\n{second}")
+    for expected in (first, second):
+        await bowl()
+        assert (await next_event(viewer, "commentary"))["text"] == expected
+    app.state.llm.complete = AsyncMock(return_value="")
+    third = await bowl()
+    assert (await next_event(viewer, "commentary"))["text"] == ball_description(third)
+
+
 async def test_invalid_gemini_line_tries_next_provider_before_template(client, viewer):
     from app.llm import LLMClient
 

@@ -103,6 +103,10 @@ def valid_comment(line: str, facts: dict, template: str) -> bool:
         return False
     if re.search(r"\b(?:off|against)\s+" + re.escape(batter), text):
         return False
+    if re.search(r"\b(?:wicket (?:for|to)|wide from|no-ball from)\s+" + re.escape(batter), text):
+        return False
+    if re.search(r"\b(?:wicket of|runs? (?:for|by))\s+" + re.escape(bowler), text):
+        return False
     if re.search(r"\b(?:overs?|innings|scorecard|target|lead|top|strike|rate|match|wickets)\b", text):
         return False
     if re.search(r"\d[A-Za-z]|[A-Za-z]\d", line):
@@ -180,6 +184,7 @@ class MatchAI:
         self.llm = llm
         self.tasks = set()
         self.spares = {}
+        self.recent = {}
 
     async def commentary(self, ball, score, watching):
         template = ball_description(ball)
@@ -197,16 +202,29 @@ class MatchAI:
         key = (ball["match_id"], ball["is_wicket"], ball["extra_type"],
                ball["runs_off_bat"], ball["extra_runs"])
         spares = self.spares.setdefault(key, deque(maxlen=12))
+        recent = self.recent.setdefault(key, deque(maxlen=4))
         if choices:
-            for line in choices[1:]:
-                line = re.sub(re.escape(ball["batsman"]), "{batter}", line, flags=re.I)
-                line = re.sub(re.escape(ball["bowler"]), "{bowler}", line, flags=re.I)
-                if line not in spares:
-                    spares.append(line)
-            return choices[0], "model"
+            # Models often put the same wording first for successive dot balls.
+            options = {}
+            for line in choices:
+                phrase = re.sub(re.escape(ball["batsman"]), "{batter}", line, flags=re.I)
+                phrase = re.sub(re.escape(ball["bowler"]), "{bowler}", phrase, flags=re.I)
+                options[phrase] = line
+            selected = min(options, key=lambda p: recent.index(p) if p in recent else -1)
+            if selected in recent:
+                recent.remove(selected)
+            recent.append(selected)
+            if selected in spares:
+                spares.remove(selected)
+            for phrase in options:
+                if phrase not in recent and phrase not in spares:
+                    spares.append(phrase)
+            return options[selected], "model"
         while spares:
-            line = spares.popleft().replace("{batter}", ball["batsman"]).replace("{bowler}", ball["bowler"])
+            phrase = spares.popleft()
+            line = phrase.replace("{batter}", ball["batsman"]).replace("{bowler}", ball["bowler"])
             if valid_comment(line, facts, template):
+                recent.append(phrase)
                 return line, "variant"
         return template, "fallback"
 

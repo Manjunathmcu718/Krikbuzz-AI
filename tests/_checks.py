@@ -1,4 +1,4 @@
-"""Shared URL and response checks for the two command-line verifiers."""
+"""Shared URL and response checks for the command-line verifiers."""
 
 from urllib.parse import urlsplit
 
