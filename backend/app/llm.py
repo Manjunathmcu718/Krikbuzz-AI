@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable
 from email.utils import parsedate_to_datetime
@@ -12,7 +13,7 @@ import httpx
 from .config import Settings
 
 logger = logging.getLogger("uvicorn.error")
-PROVIDER_TIMEOUT = 3.0
+PROVIDER_TIMEOUT = 4.0
 MAX_IN_FLIGHT = 3
 CHAT_URLS = {
     "mistral": "https://api.mistral.ai/v1/chat/completions",
@@ -31,6 +32,15 @@ def retry_delay(response: httpx.Response) -> float:
             return max(1, parsedate_to_datetime(header).timestamp() - time.time())
         except (TypeError, ValueError, OverflowError):
             pass
+    # Gemini can return a structured retry delay instead of an HTTP header.
+    try:
+        for item in response.json()["error"]["details"]:
+            if item.get("@type") == "type.googleapis.com/google.rpc.RetryInfo":
+                delay = re.fullmatch(r"(\d+(?:\.\d+)?)s", item["retryDelay"])
+                if delay:
+                    return max(1, float(delay[1]))
+    except (KeyError, ValueError, TypeError, AttributeError):
+        pass
     return 30.0
 
 

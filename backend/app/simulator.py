@@ -124,7 +124,7 @@ async def store_delivery(conn: asyncpg.Connection, match_id: str):
         return dict(row), reset, scored, current, rows
 
 
-async def bowl(pool: asyncpg.Pool, feeds, match_id: str, *, ai=None) -> dict | None:
+async def bowl(pool: asyncpg.Pool, feeds, match_id: str, *, ai=None, read_pool=None) -> dict | None:
     feed = feeds[match_id]
     clock = asyncio.get_running_loop().time
     started = clock()
@@ -149,7 +149,7 @@ async def bowl(pool: asyncpg.Pool, feeds, match_id: str, *, ai=None) -> dict | N
             ai.start(ai.after_ball(feed, match, rows))
         if scored and feed.viewers:
             feed.publish(scored)
-            feed.refresh_board(pool, match_id, created["seq"])
+            feed.refresh_board(read_pool if read_pool is not None else pool, match_id, created["seq"])
         return created
 
 

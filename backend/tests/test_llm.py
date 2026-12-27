@@ -159,3 +159,14 @@ async def test_busy_provider_falls_through_without_queuing(settings):
     client._request = request
     assert await client.complete("sys", "q", fallback=lambda: "local") == "OK"
     assert client.in_flight["mistral"] == 0
+
+
+async def test_structured_quota_delay_and_header_precedence():
+    from app.llm import retry_delay
+
+    info = {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "8.25s"}
+    response = httpx.Response(429, json={"error": {"details": [info]}})
+    assert retry_delay(response) == 8.25
+    response.headers["Retry-After"] = "41"
+    assert retry_delay(response) == 41
+    assert retry_delay(httpx.Response(429, text="no details")) == 30

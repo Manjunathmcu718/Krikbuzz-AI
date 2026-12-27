@@ -63,7 +63,7 @@ def preserves_fact(text: str, fact: str, names: list[str]) -> bool:
 async def generate(llm, system: str, data: dict, fallback: str, *, temperature: float, valid) -> str:
     """Reject unsupported answers at each provider and again at the consumer."""
     try:
-        async with asyncio.timeout(13):
+        async with asyncio.timeout(17):
             text = await llm.complete(
                 system, json.dumps(data, ensure_ascii=False, separators=(",", ":")),
                 temperature=temperature, fallback=lambda: fallback, validate=valid,

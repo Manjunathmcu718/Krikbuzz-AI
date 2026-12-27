@@ -320,6 +320,41 @@ async def test_every_watched_ball_has_its_own_model_attempt(client, viewer):
     assert all(row["commentary_source"] == "model" for row in history)
 
 
+async def test_unused_alternative_only_covers_same_result_once(client, viewer, monkeypatch):
+    outcomes = iter([1, 0, 1, 1])
+    monkeypatch.setattr(simulator.random, "choices", lambda *args, **kwargs: [next(outcomes)])
+    first = "Yashasvi Jaiswal scores 1 off Josh Hazlewood."
+    alternative = "Josh Hazlewood concedes 1 run to Yashasvi Jaiswal."
+    wrong = "Yashasvi Jaiswal takes 2 runs off Josh Hazlewood."
+    model = AsyncMock(side_effect=["\n".join((first, wrong, alternative, alternative)), "", "", ""])
+    app.state.llm.complete = model
+    for _ in range(4):
+        await bowl()
+        await app.state.ai.drain()
+    history = (await client.get(BASE + "/balls")).json()["balls"]
+    assert model.await_count == 4
+    assert [b["commentary_source"] for b in history] == ["model", "fallback", "variant", "fallback"]
+    assert history[0]["commentary"] == first
+    assert history[2]["commentary"] == "Josh Hazlewood concedes 1 run to Shubman Gill."
+    for ball in history:
+        event = await next_event(viewer, "commentary")
+        assert event["seq"] == ball["seq"] and event["text"] == ball["commentary"]
+
+
+async def test_validity_is_independent_of_fallback_wording():
+    from app.ai import valid_comment
+
+    facts = dict(batsman="Travis Head", bowler="Axar Patel", extra_type=None, extra_runs=0,
+                 runs_off_bat=2, is_wicket=False, total_runs=2)
+    for seq in range(4):
+        template = ball_description({**facts, "seq": seq})
+        assert valid_comment("Travis Head scores 2 off Axar Patel.", facts, template)
+        assert valid_comment("Axar Patel to Travis Head, two runs.", facts, template)
+        assert not valid_comment("Travis Head to Axar Patel, 2 runs.", facts, template)
+        assert not valid_comment("Axar Patel to Travis Head, 2 runs in 2 overs.", facts, template)
+        assert not valid_comment("Travis Head takes a single off Axar Patel.", facts, template)
+
+
 async def test_invalid_gemini_line_tries_next_provider_before_template(client, viewer):
     from app.llm import LLMClient
 

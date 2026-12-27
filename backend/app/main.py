@@ -21,16 +21,22 @@ async def lifespan(app: FastAPI):
     app.state.settings = settings
     app.state.feeds = live.feeds
     app.state.chat_limiter = chat.ChatLimiter()
-    async with httpx.AsyncClient() as http, asyncpg.create_pool(
-        settings.database_url, min_size=1, max_size=10, command_timeout=10
-    ) as pool:
+    # Reserve one of ten connections for timer writes. Reconnect storms, history
+    # reads and AI updates can use the other nine without delaying the next tick.
+    db = dict(dsn=settings.database_url, min_size=1, command_timeout=10)
+    async with (
+        httpx.AsyncClient() as http,
+        asyncpg.create_pool(**db, max_size=9) as pool,
+        asyncpg.create_pool(**db, max_size=1) as timer_pool,
+    ):
         app.state.llm = LLMClient(settings, http)
         app.state.pool = pool
         app.state.ai = ai.MatchAI(pool, app.state.llm)
         app.state.answers = ask.AnswerCache()
         await initialize(pool, settings)
         simulator = asyncio.create_task(
-            run_simulator(pool, app.state.feeds, settings.demo_ball_interval_sec, ai=app.state.ai),
+            run_simulator(timer_pool, app.state.feeds, settings.demo_ball_interval_sec,
+                          ai=app.state.ai, read_pool=pool),
             name="demo-simulator",
         )
         try:

@@ -1,10 +1,29 @@
 """Optional contract test using a fresh schema in a PostgreSQL test database."""
 
 import asyncio
+from contextlib import AsyncExitStack
 
 import httpx
 
 from app.main import app, lifespan
+
+
+def test_timer_can_publish_when_all_request_connections_are_busy(test_database, monkeypatch):
+    monkeypatch.setenv("DEMO_BALL_INTERVAL_SEC", "0.15")
+
+    async def saturate_request_pool():
+        async with lifespan(app), AsyncExitStack() as stack:
+            pool = app.state.pool
+            connections = [await stack.enter_async_context(pool.acquire())
+                           for _ in range(pool.get_max_size())]
+            assert pool.get_idle_size() == 0
+            query = "SELECT count(*) FROM balls WHERE match_id='demo'"
+            before = await connections[0].fetchval(query)
+            async with asyncio.timeout(2):
+                while await connections[0].fetchval(query) < before + 2:
+                    await asyncio.sleep(0.05)
+
+    asyncio.run(saturate_request_pool())
 
 
 def test_api(monkeypatch, test_database):
