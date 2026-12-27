@@ -40,6 +40,7 @@ async def lifespan(app: FastAPI):
             with suppress(asyncio.CancelledError):
                 await simulator
             await app.state.ai.drain()
+            await asyncio.gather(*(feed.board_task for feed in live.feeds.values() if feed.board_task))
             live.feeds.clear()
 
 

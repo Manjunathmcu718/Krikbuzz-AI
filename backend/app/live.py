@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections import defaultdict
 from contextlib import suppress
 
@@ -9,6 +10,7 @@ from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 
 from .database import balls_since
+from .predictions import leaderboard
 
 router = APIRouter()
 REPLAY_BATCH_SIZE = 250
@@ -46,6 +48,27 @@ class MatchFeed:
         self.viewers = set()
         # Keep publication in commit order even when multiple admin calls race.
         self.write_lock = asyncio.Lock()
+        self.board_task = None
+        self.last_scored_seq = 0
+
+    def refresh_board(self, pool, match_id, seq):
+        """Coalesce overlapping refreshes so a stale ranking can't replace a newer one."""
+        self.last_scored_seq = seq
+        if self.board_task is None or self.board_task.done():
+            self.board_task = asyncio.create_task(self._send_board(pool, match_id))
+
+    async def _send_board(self, pool, match_id):
+        while self.viewers:
+            seq = self.last_scored_seq
+            try:
+                async with asyncio.timeout(5):
+                    board = await leaderboard(pool, match_id)
+                if seq == self.last_scored_seq:
+                    self.publish({"type": "leaderboard", "matchId": match_id, "leaderboard": board})
+            except Exception as error:
+                logging.getLogger("uvicorn.error").warning("Leaderboard refresh failed (%s)", type(error).__name__)
+            if seq == self.last_scored_seq:
+                return
 
     def publish(self, event: dict):
         if not self.viewers:

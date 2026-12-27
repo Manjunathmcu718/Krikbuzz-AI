@@ -17,9 +17,12 @@ router = APIRouter(tags=["match AI"])
 logger = logging.getLogger("uvicorn.error")
 COMMENTARY_PROMPT = (
     "Write one cricket commentary sentence of at most 25 words about this delivery. "
-    "Use only the JSON, the supplied player names and the exact ball outcome. "
+    "Include both players' full names exactly once. Keep their roles and the exact outcome. "
     "Never infer fielders, dismissal method, shot, speed, pitch, venue or history. "
-    "Describe the outcome only. Use digits for runs. No markdown."
+    "Vary the phrasing. Do not quote the score, over or any other numbers. "
+    "For a wicket say wicket, for zero runs say dot ball, otherwise use digits for runs. "
+    "For a wide state only the extra. For a no-ball state bat runs then extras, in digits. "
+    "Return only the sentence."
 )
 SUMMARY_PROMPT = (
     "Write exactly three concise cricket highlights for this innings as a JSON array "
@@ -31,26 +34,45 @@ SUMMARY_PROMPT = (
 def ball_description(ball) -> str:
     batter, bowler = ball["batsman"], ball["bowler"]
     runs, extras = ball["runs_off_bat"], ball["extra_runs"]
-    alternate = ball["seq"] % 2 == 0
     if ball["is_wicket"]:
-        if alternate:
-            return f"{batter} is out, a wicket for {bowler}."
-        return f"{bowler} takes the wicket of {batter}."
-    if ball["extra_type"] == "wide":
-        return f"{bowler} bowls a wide to {batter}, adding {extras} extra."
-    if ball["extra_type"] == "noball":
-        return f"No-ball from {bowler}, {batter} adds {runs} off the bat plus {extras} extra."
-    if runs == 0:
-        if alternate:
-            return f"{bowler} keeps {batter} scoreless on this delivery."
-        return f"Dot ball from {bowler} to {batter}."
-    if runs in (4, 6):
-        if alternate:
-            return f"{batter} scores {runs} off {bowler}."
-        return f"{'Four' if runs == 4 else 'Six'} for {batter} off {bowler}."
-    if alternate:
-        return f"{bowler} to {batter}, {runs} {'run' if runs == 1 else 'runs'}."
-    return f"{batter} takes {runs} {'run' if runs == 1 else 'runs'} off {bowler}."
+        lines = (
+            f"{batter} is out, a wicket for {bowler}.",
+            f"{bowler} takes the wicket of {batter}.",
+            f"Wicket for {bowler} as {batter} departs.",
+        )
+    elif ball["extra_type"] == "wide":
+        lines = (
+            f"{bowler} bowls a wide to {batter}, adding {extras} extra.",
+            f"Wide from {bowler} to {batter}, {extras} extra on the board.",
+        )
+    elif ball["extra_type"] == "noball":
+        lines = (
+            f"No-ball from {bowler}, {batter} adds {runs} off the bat plus {extras} extra.",
+            f"{bowler} bowls a no-ball, {batter} scores {runs} plus {extras} extra.",
+        )
+    elif runs == 0:
+        lines = (
+            f"{bowler} keeps {batter} scoreless on this delivery.",
+            f"Dot ball from {bowler} to {batter}.",
+            f"No run for {batter} off {bowler}.",
+            f"{bowler} to {batter}, the score stays put.",
+        )
+    elif runs in (4, 6):
+        outcome = "four" if runs == 4 else "six"
+        lines = (
+            f"{batter} scores {runs} off {bowler}.",
+            f"{outcome.title()} for {batter} off {bowler}.",
+            f"{bowler} to {batter}, and that goes for {outcome}!",
+        )
+    else:
+        amount = f"{runs} {'run' if runs == 1 else 'runs'}"
+        lines = (
+            f"{bowler} to {batter}, {amount}.",
+            f"{batter} takes {amount} off {bowler}.",
+            f"{batter} picks up {amount} from {bowler}.",
+            f"{bowler} concedes {amount} to {batter}.",
+        )
+    return lines[ball["seq"] % len(lines)]
 
 
 def commentary_facts(ball, score):
@@ -66,22 +88,37 @@ def valid_comment(line: str, facts: dict, template: str) -> bool:
     if not (1 <= len(line.split()) <= 25) or len(line) > 240 or re.search(r"[\r\n]|[.!?]\s", line):
         return False
     text = line.casefold()
-    if not any(facts[key].lower() in text for key in ("batsman", "bowler")):
+    batter, bowler = facts["batsman"].casefold(), facts["bowler"].casefold()
+    if text.count(batter) != 1 or text.count(bowler) != 1:
+        return False
+    if re.search(re.escape(bowler) + r"\s+(?:scores|hits|picks|adds|gets a single)\b", text):
+        return False
+    if re.search(re.escape(batter) + r"\s+(?:bowls|concedes|dismisses|takes the wicket)\b", text):
         return False
     runs = facts["runs_off_bat"]
     outcome = {0: "dot", 1: "single", 2: "double", 3: "three", 4: "four", 6: "six"}.get(runs)
-    source = template if facts["is_wicket"] or facts["extra_type"] else f"{template} {outcome}"
+    source = f"{template} hits earns collects finds against concedes gives away"
+    if facts["is_wicket"]:
+        source += " dismisses dismissal falls departs"
+    elif facts["extra_type"]:
+        source += " extra extras plus bat adding"
+    elif runs == 0:
+        source += " no dot keeps scoreless denies"
+    else:
+        source += f" {outcome}"
     if not numbers_grounded(line, facts) or not uses_known_words(line, source):
         return False
     values = numbers(line)
     if facts["is_wicket"]:
-        return "wicket" in text and not values
+        return "wicket" in text and not values and not re.search(r"\b(runs?|dot|boundary)\b", text)
     if "wicket" in text:
         return False
-    if "boundary" in text and runs not in (4, 6):
+    if "boundary" in text and runs != 4:
         return False
     if facts["extra_type"]:
         return facts["extra_type"] in re.sub(r"[- ]", "", text) and values == numbers(template)
+    if re.search(r"\b(extras?|overs?|wide|no-ball)\b", text):
+        return False
     return values == [runs] or (not values and outcome in re.findall(r"\w+", text))
 
 
@@ -122,7 +159,6 @@ class MatchAI:
         self.pool = pool
         self.llm = llm
         self.tasks = set()
-        self.next_commentary_at = 0.0
 
     def start(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -148,21 +184,22 @@ class MatchAI:
             self.start(self.summarize(feed, match, rows, watching))
 
         template = ball_description(ball)
-        line = template
-        if watching and asyncio.get_running_loop().time() >= self.next_commentary_at:
-            self.next_commentary_at = asyncio.get_running_loop().time() + 15.0
+        generated = ""
+        if watching:
             facts = commentary_facts(ball, score)
-            line = await generate(
-                self.llm, COMMENTARY_PROMPT, facts, template, temperature=0.2,
+            generated = await generate(
+                self.llm, COMMENTARY_PROMPT, facts, "", temperature=0.3,
                 valid=lambda text: valid_comment(text, facts, template),
             )
-            if line != template:
-                logger.info("Accepted AI commentary for seq %s", ball["seq"])
+        # Record how the line was obtained even if the model reproduces a template.
+        source = "model" if generated else ("fallback" if watching else "no_viewers")
+        line = generated or template
         async with asyncio.timeout(3):
             await self.pool.execute(
-                "UPDATE balls SET commentary = $1 WHERE match_id = $2 AND seq = $3",
-                line, match_id, ball["seq"],
+                "UPDATE balls SET commentary = $1, commentary_source = $2 WHERE match_id = $3 AND seq = $4",
+                line, source, match_id, ball["seq"],
             )
+        logger.info("Commentary seq=%s source=%s", ball["seq"], source)
         feed.publish({"type": "commentary", "matchId": match_id, "seq": ball["seq"], "text": line})
 
     async def summarize(self, feed, match, rows, watching):

@@ -40,15 +40,13 @@ def points_for(pick: str, actual: str) -> int:
     return (10, 3, 0)[distance]
 
 
-async def score_over(conn, ball) -> dict:
+async def score_over(conn, ball, previous) -> dict:
     """Run inside the transaction that inserts legal ball six."""
     key = (ball["match_id"], ball["cycle_id"], ball["innings"], ball["over_num"])
-    runs = await conn.fetchval(
-        """
-        SELECT SUM(total_runs) FROM balls
-        WHERE match_id = $1 AND cycle_id = $2 AND innings = $3 AND over_num = $4
-        """,
-        *key,
+    # The writer already read this cycle under the match lock, before ball six.
+    runs = ball["total_runs"] + sum(
+        b["total_runs"] for b in previous
+        if b["innings"] == ball["innings"] and b["over_num"] == ball["over_num"]
     )
     actual = bucket_for(runs)
     # Compute the three awards once and score all pending picks in one statement.

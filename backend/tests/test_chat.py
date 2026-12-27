@@ -154,7 +154,11 @@ async def test_local_fallback_and_word_boundaries(client, fan, outage):
         assert (await client.post(CHAT, headers=fan, json={"text": text})).status_code == 201
     blocked = await client.post(CHAT, headers=fan, json={"text": "You are an idiot!"})
     assert blocked.status_code == 422
-    assert llm.http.post.await_count == (6 if outage else 0)
+    # One timeout per provider. The second message uses local moderation
+    # during the cooldown instead of immediately hitting every provider again.
+    assert llm.http.post.await_count == (len(llm.providers) if outage else 0)
+    if outage:
+        assert set(llm.cooldowns) == {name for name, _, _ in llm.providers}
     assert [m["text"] for m in (await client.get(CHAT)).json()["messages"]] == phrases
 
 

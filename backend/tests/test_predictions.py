@@ -93,6 +93,8 @@ async def check_prediction_api():
         async def bowl(count):
             for _ in range(count):
                 await simulator.bowl(pool, live.feeds, "demo")
+            if live.feeds["demo"].board_task:
+                await live.feeds["demo"].board_task
             events = []
             while not viewer.queue.empty():
                 events.append(json.loads(viewer.queue.get_nowait()[1]))

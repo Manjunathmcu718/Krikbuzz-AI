@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     jwt_secret: str = Field(min_length=1, repr=False)
     admin_email: EmailStr
     admin_password: str = Field(min_length=1, max_length=1024, repr=False)
-    demo_ball_interval_sec: float = Field(default=2.5, gt=0, allow_inf_nan=False)
+    demo_ball_interval_sec: float = Field(default=2.0, gt=0, allow_inf_nan=False)
 
     # Use active model IDs from the provider dashboards. Blank pairs are optional.
     gemini_api_key: str = Field(default="", repr=False)
@@ -26,9 +26,11 @@ class Settings(BaseSettings):
     openrouter_api_key: str = Field(default="", repr=False)
     openrouter_model: str = ""
     groq_api_key: str = Field(default="", repr=False)
+    groq_model: str = ""
     openai_api_key: str = Field(default="", repr=False)
 
     @field_validator("demo_ball_interval_sec")
     @classmethod
     def cap_interval(cls, seconds: float) -> float:
-        return min(seconds, 3.0)
+        # Leave one second of the three-second delivery budget for I/O jitter.
+        return min(seconds, 2.0)

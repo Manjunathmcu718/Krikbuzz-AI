@@ -99,6 +99,7 @@ async def test_admin_delivery_without_viewers_skips_model_but_saves_line(client)
     app.state.llm.complete.assert_not_awaited()
     row = (await client.get(BASE + "/balls")).json()["balls"][0]
     assert row["commentary"] == ball_description(row)
+    assert row["commentary_source"] == "no_viewers"
 
 
 async def test_commentary_uses_one_delivery_and_keeps_the_ball_cursor(client, viewer):
@@ -120,6 +121,7 @@ async def test_ungrounded_commentary_uses_template(client, viewer):
     app.state.llm.complete = AsyncMock(return_value="Jaiswal hits 99 runs at Eden Gardens.")
     ball = await bowl()
     assert (await next_event(viewer, "commentary"))["text"] == ball_description(ball)
+    assert await app.state.pool.fetchval("SELECT commentary_source FROM balls WHERE seq=1") == "fallback"
 
 
 async def test_public_answers_use_db_stats_and_handle_ties(client):
@@ -302,25 +304,68 @@ async def test_failed_commentary_update_does_not_break_delivery(client, caplog):
     assert [b["seq"] for b in rows] == [1, 2]
     assert rows[0]["commentary"] is None and rows[1]["commentary"]
 
-async def test_commentary_throttle_publishes_templates_between_calls(monkeypatch):
-    from app import ai
-    events = []
-    pool = SimpleNamespace(execute=AsyncMock())
-    feed = SimpleNamespace(publish=events.append)
-    monkeypatch.setattr(ai, "calculate_scoreboard", lambda *args, **kwargs: {})
-    monkeypatch.setattr(ai, "innings_finished", lambda *args: False)
-    monkeypatch.setattr(ai.live, "active_viewer_count", lambda match_id: 1)
-    monkeypatch.setattr(ai, "ball_description", lambda ball: "template")
-    monkeypatch.setattr(ai, "commentary_facts", lambda *args: {})
-    generate = AsyncMock(return_value="generated")
-    monkeypatch.setattr(ai, "generate", generate)
-    engine = ai.MatchAI(pool, object())
-    ball = {"match_id": "demo", "cycle_id": 1, "innings": 1, "seq": 1}
-    await engine.after_ball(feed, {}, [ball])
-    ball["seq"] = 2
-    await engine.after_ball(feed, {}, [ball])
-    assert generate.await_count == 1
-    assert [event["text"] for event in events] == ["generated", "template"]
-    engine.next_commentary_at = 0
-    await engine.after_ball(feed, {}, [ball])
-    assert generate.await_count == 2
+
+async def test_every_watched_ball_has_its_own_model_attempt(client, viewer):
+    async def describe(system, prompt, **options):
+        facts = json.loads(prompt)
+        return f"{facts['batsman']} takes a single off {facts['bowler']}."
+
+    app.state.llm.complete = AsyncMock(side_effect=describe)
+    await bowl(5)
+    await app.state.ai.drain()
+    assert app.state.llm.complete.await_count == 5
+    events = [await next_event(viewer, "commentary") for _ in range(5)]
+    assert sorted(event["seq"] for event in events) == list(range(1, 6))
+    history = (await client.get(BASE + "/balls")).json()["balls"]
+    assert all(row["commentary_source"] == "model" for row in history)
+
+
+async def test_invalid_gemini_line_tries_next_provider_before_template(client, viewer):
+    from app.llm import LLMClient
+
+    accepted = "Yashasvi Jaiswal takes a single off Josh Hazlewood."
+    llm = LLMClient(app.state.settings, None)
+    llm.providers = (("gemini", "test", "model"), ("mistral", "test", "model"))
+    llm._request = AsyncMock(side_effect=[
+        "Josh Hazlewood scores 1 off Yashasvi Jaiswal.", accepted,
+    ])
+    app.state.ai.llm = llm
+    await bowl()
+    assert (await next_event(viewer, "commentary"))["text"] == accepted
+    assert llm._request.await_count == 2
+
+
+async def test_slow_leaderboard_does_not_block_next_ball(client, viewer, monkeypatch):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked(*args):
+        started.set()
+        await release.wait()
+        return []
+
+    monkeypatch.setattr(live, "leaderboard", blocked)
+    try:
+        await asyncio.wait_for(bowl(6), 2)
+        await asyncio.wait_for(started.wait(), 2)
+        assert (await asyncio.wait_for(bowl(), 2))["seq"] == 7
+    finally:
+        release.set()
+    assert (await next_event(viewer, "leaderboard"))["leaderboard"] == []
+
+
+@pytest.mark.parametrize("outcome,valid,invalid", [
+    (0, "Dot ball from Bowler to Batter.", "Bowler to Batter, 1 run."),
+    (4, "Batter hits 4 off Bowler.", "Bowler scores 4 off Batter."),
+    ("wicket", "Bowler takes the wicket of Batter.", "Bowler takes the wicket of Batter for 0."),
+    ("wide", "Bowler bowls a wide to Batter, 1 extra.", "Bowler bowls a wide to Batter, 2 extras."),
+    ("noball", "No-ball from Bowler, Batter adds 4 plus 1 extra.", "No-ball from Bowler, Batter adds 5 plus 1 extra."),
+])
+async def test_commentary_keeps_roles_outcomes_and_extras(outcome, valid, invalid):
+    from app.ai import valid_comment
+    extra = outcome if outcome in ("wide", "noball") else None
+    runs = 4 if outcome in (4, "noball") else 0
+    facts = dict(batsman="Batter", bowler="Bowler", extra_type=extra, extra_runs=int(bool(extra)),
+                 runs_off_bat=runs, is_wicket=outcome == "wicket", seq=1, total_runs=runs+int(bool(extra)))
+    template = ball_description(facts)
+    assert valid_comment(valid, facts, template)
+    assert not valid_comment(invalid, facts, template)

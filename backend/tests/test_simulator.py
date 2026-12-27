@@ -1,5 +1,8 @@
 import asyncio
 from contextlib import suppress
+from types import SimpleNamespace
+
+import pytest
 
 from app import simulator
 
@@ -48,3 +51,29 @@ def test_timer_retries_a_failed_delivery(monkeypatch):
                 await task
 
     asyncio.run(check_retry())
+
+
+def test_deadline_compensates_for_delays_without_a_catch_up_burst(monkeypatch):
+    now = 0.0
+    starts = []
+    durations = iter([0.6, 0.5, 5.0, 0.3])
+
+    async def fake_bowl(*args):
+        nonlocal now
+        starts.append(now)
+        if len(starts) == 5:
+            raise asyncio.CancelledError
+        now += next(durations)
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+        if len(starts) == 1:
+            now += 0.1  # Simulate waking late on the first tick.
+
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(simulator, "asyncio", SimpleNamespace(get_running_loop=lambda: clock, sleep=sleep))
+    monkeypatch.setattr(simulator, "bowl", fake_bowl)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(simulator.run_simulator(None, {}, 2))
+    assert starts == pytest.approx([0, 2.1, 4, 9, 11])

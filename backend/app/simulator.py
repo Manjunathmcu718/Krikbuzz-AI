@@ -7,10 +7,10 @@ import random
 import asyncpg
 
 from .database import cycle_balls
-from .predictions import leaderboard, score_over
+from .predictions import score_over
 from .scoreboard import calculate_scoreboard, innings_finished
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 
 # Batting order. The last five players in each XI take turns bowling.
 INDIA = (
@@ -91,23 +91,24 @@ async def store_delivery(conn: asyncpg.Connection, match_id: str):
             return None
         balls = await cycle_balls(conn, match)
         ball = next_delivery(match, balls)
-        seq = await conn.fetchval(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM balls WHERE match_id = $1", match_id
+        # The ordered cycle includes the latest committed seq, even when
+        # this delivery starts a new cycle. Only an empty cycle needs a lookup.
+        last_seq = balls[-1]["seq"] if balls else await conn.fetchval(
+            "SELECT COALESCE(MAX(seq), 0) FROM balls WHERE match_id = $1", match_id
         )
-        if ball["cycle_id"] != match["cycle_id"] or ball["innings"] != match["current_innings"]:
-            await conn.execute(
-                "UPDATE matches SET cycle_id = $2, current_innings = $3 WHERE id = $1",
-                match_id, ball["cycle_id"], ball["innings"],
-            )
         row = await conn.fetchrow(
             """
+            WITH transition AS (
+                UPDATE matches SET cycle_id = $3, current_innings = $4
+                WHERE id = $1 AND (cycle_id, current_innings) IS DISTINCT FROM ($3, $4)
+            )
             INSERT INTO balls (
                 match_id, seq, cycle_id, innings, over_num, ball_in_over, is_legal,
                 extra_type, runs_off_bat, extra_runs, total_runs, is_wicket, batsman, bowler
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             RETURNING *
             """,
-            match_id, seq, ball["cycle_id"], ball["innings"], ball["over_num"],
+            match_id, last_seq + 1, ball["cycle_id"], ball["innings"], ball["over_num"],
             ball["ball_in_over"], ball["is_legal"], ball["extra_type"], ball["runs_off_bat"],
             ball["extra_runs"], ball["total_runs"], ball["is_wicket"],
             ball["batsman"], ball["bowler"],
@@ -115,7 +116,7 @@ async def store_delivery(conn: asyncpg.Connection, match_id: str):
 
         scored = None
         if row["is_legal"] and row["ball_in_over"] == 6:
-            scored = await score_over(conn, row)
+            scored = await score_over(conn, row, balls)
         reset = row["cycle_id"] != match["cycle_id"]
         # Capture exactly this delivery's cycle. A later task must never read ahead.
         current = {**dict(match), "current_innings": row["innings"], "cycle_id": row["cycle_id"]}
@@ -125,7 +126,10 @@ async def store_delivery(conn: asyncpg.Connection, match_id: str):
 
 async def bowl(pool: asyncpg.Pool, feeds, match_id: str, *, ai=None) -> dict | None:
     feed = feeds[match_id]
+    clock = asyncio.get_running_loop().time
+    started = clock()
     async with feed.write_lock, pool.acquire() as conn:
+        acquired = clock()
         result = await store_delivery(conn, match_id)
         if result is None:
             return None
@@ -137,27 +141,27 @@ async def bowl(pool: asyncpg.Pool, feeds, match_id: str, *, ai=None) -> dict | N
                 "cycle_id": created["cycle_id"], "first_seq": created["seq"],
             })
         feed.publish({"type": "ball", **created})
+        published = clock()
+        if published - started > 0.75:
+            logger.warning("Slow ball seq=%s lock_and_pool_ms=%.0f write_and_publish_ms=%.0f",
+                           created["seq"], (acquired - started) * 1000, (published - acquired) * 1000)
         if ai is not None:
             ai.start(ai.after_ball(feed, match, rows))
         if scored and feed.viewers:
             feed.publish(scored)
-            try:
-                board = await leaderboard(conn, match_id)
-            except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
-                # A failed refresh must not turn a committed delivery into a failed POST.
-                logger.exception("Leaderboard refresh failed for %s", match_id)
-            else:
-                feed.publish({"type": "leaderboard", "matchId": match_id, "leaderboard": board})
+            feed.refresh_board(pool, match_id, created["seq"])
         return created
 
 
 async def run_simulator(pool: asyncpg.Pool, feeds, interval: float, **bowl_options) -> None:
     loop = asyncio.get_running_loop()
+    deadline = loop.time()
     while True:
-        started = loop.time()
         try:
             await bowl(pool, feeds, "demo", **bowl_options)
         except Exception:
             logger.exception("Demo delivery failed. Retrying on the next tick.")
-        # Include DB time in the interval. Cancellation still propagates on shutdown.
-        await asyncio.sleep(max(0, interval - (loop.time() - started)))
+        # Stay on a monotonic clock. Never emit a backlog after a long outage.
+        now = loop.time()
+        deadline = max(deadline + interval, now)
+        await asyncio.sleep(deadline - now)

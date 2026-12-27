@@ -21,6 +21,7 @@ def settings():
         gemini_api_key="secret-one", gemini_model="test-gemini",
         mistral_api_key="secret-two", mistral_model="test-mistral",
         openrouter_api_key="secret-three", openrouter_model="test/router",
+        groq_api_key="", groq_model="",
     )
 
 
@@ -122,3 +123,39 @@ async def test_transient_status_cools_down_provider(settings, status):
         client.cooldowns["gemini"] = 0
         assert await client.complete("sys", "prompt", fallback=lambda: "local") == "local"
         assert len(requests) == 2
+
+
+async def test_retry_after_and_groq_fallback(settings):
+    calls = []
+    settings.groq_api_key, settings.groq_model = "test", "example-model"
+    settings.mistral_api_key = settings.openrouter_api_key = ""
+
+    def handler(request):
+        calls.append(request.url.host)
+        if request.url.host == "api.groq.com":
+            assert request.url.path == "/openai/v1/chat/completions"
+            return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+        return httpx.Response(429, headers={"Retry-After": "75"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = LLMClient(settings, http)
+        before = asyncio.get_running_loop().time()
+        for _ in range(2):
+            assert await client.complete("sys", "q", fallback=lambda: "local") == "OK"
+        assert client.cooldowns["gemini"] >= before + 75
+        assert calls == ["generativelanguage.googleapis.com", "api.groq.com", "api.groq.com"]
+
+
+async def test_busy_provider_falls_through_without_queuing(settings):
+    from app.llm import MAX_IN_FLIGHT
+
+    client = LLMClient(settings, None)
+    client.in_flight["gemini"] = MAX_IN_FLIGHT
+
+    async def request(name, *args):
+        assert name == "mistral"
+        return "OK"
+
+    client._request = request
+    assert await client.complete("sys", "q", fallback=lambda: "local") == "OK"
+    assert client.in_flight["mistral"] == 0
